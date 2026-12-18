@@ -201,12 +201,15 @@ public sealed partial class ViewerWindow : Window
         Status.Text = format + " · wczytywanie wymiarów…";
         DetailsDimensionsText.Text = "Wymiary: wczytywanie…";
         ImageMessage.Text = "";
-        FullImage.Source = null;
-        ZoomScroll.ChangeView(0, 0, null, disableAnimation: true);
-        LoadingIndicator.IsActive = true;
+        // Invalidate the previous image geometry before any ViewChanged event.
         _imageWidth = 0;
         _imageHeight = 0;
         _fitToWindow = true;
+        _currentPercent = 100;
+        FullImage.Opacity = 0;
+        FullImage.Source = null;
+        if (!_isVideo) ZoomScroll.ChangeView(0, 0, 1f, disableAnimation: true);
+        LoadingIndicator.IsActive = true;
         ZoomLabel.Text = "—%";
 
         try
@@ -241,7 +244,8 @@ public sealed partial class ViewerWindow : Window
             await bitmap.SetSourceAsync(imageStream);
             if (ticket != _loadVersion || !_ready) return;
             FullImage.Source = bitmap;
-            SetImageFitDimensions(bitmap);
+            await FitNewPhotoAsync(bitmap, ticket);
+            if (ticket != _loadVersion || !_ready) return;
             SlidePhotoFromSide();
             var displayedWidth = originalWidth > 0 ? originalWidth : (uint)bitmap.PixelWidth;
             var displayedHeight = originalHeight > 0 ? originalHeight : (uint)bitmap.PixelHeight;
@@ -363,7 +367,7 @@ public sealed partial class ViewerWindow : Window
 
     private void PhotoPan_Pressed(object sender, PointerRoutedEventArgs e)
     {
-        if (!_ready || _isVideo || FullImage.Source is null || _panPointer is not null ||
+        if (!_ready || _isVideo || FullImage.Source is null || FullImage.Opacity == 0 || _panPointer is not null ||
             e.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
             (ZoomScroll.ScrollableWidth <= 0.5 && ZoomScroll.ScrollableHeight <= 0.5))
             return;
@@ -425,23 +429,42 @@ public sealed partial class ViewerWindow : Window
         return _context.SourceId is null ? "Cała galeria" : "Wybrane źródło";
     }
 
-    private void SetImageFitDimensions(BitmapImage bitmap)
+    private async Task FitNewPhotoAsync(BitmapImage bitmap, int ticket)
     {
         _imageWidth = bitmap.PixelWidth;
         _imageHeight = bitmap.PixelHeight;
-        if (_imageWidth <= 0 || _imageHeight <= 0) return;
-        RecalculateFit();
-        if (_fitToWindow) FitToWindow(animate: false);
-        else ChangeZoom(_currentPercent, animate: false);
-        // Retry after the image's layout pass: ChangeView can be rejected when
-        // the ScrollViewer has not measured its new content yet.
-        _dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        if (_imageWidth <= 0 || _imageHeight <= 0)
         {
-            if (!_ready || !ReferenceEquals(FullImage.Source, bitmap) || !_fitToWindow)
-                return;
-            RecalculateFit();
-            FitToWindow(animate: false);
-        });
+            FullImage.Opacity = 1;
+            return;
+        }
+
+        // ChangeView can be rejected while the old extent or zoom animation
+        // is still active. Wait for the new layout, then explicitly fit at zero
+        // offsets; do not reveal a frame at the previous photo's zoom.
+        try
+        {
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                if (!_ready || ticket != _loadVersion ||
+                    !ReferenceEquals(FullImage.Source, bitmap) || !_fitToWindow) return;
+                RecalculateFit();
+                ZoomScroll.UpdateLayout();
+                FitToWindow(animate: false);
+                await Task.Delay(25);
+                if (!_ready || ticket != _loadVersion ||
+                    !ReferenceEquals(FullImage.Source, bitmap) || !_fitToWindow) return;
+                var target = Math.Clamp(_fitScale / ImageBaseScale, 0.1, 10);
+                if (Math.Abs(ZoomScroll.ZoomFactor - target) < 0.002 &&
+                    ZoomScroll.HorizontalOffset < 1 && ZoomScroll.VerticalOffset < 1)
+                    break;
+            }
+        }
+        finally
+        {
+            if (_ready && ticket == _loadVersion && ReferenceEquals(FullImage.Source, bitmap))
+                FullImage.Opacity = 1;
+        }
     }
 
     private void ZoomScroll_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -456,7 +479,7 @@ public sealed partial class ViewerWindow : Window
         {
             if (!_ready || _imageWidth <= 0 || _imageHeight <= 0) return;
             RecalculateFit();
-            if (_fitToWindow) FitToWindow();
+            if (_fitToWindow) FitToWindow(animate: FullImage.Opacity != 0);
             else ChangeZoom(_currentPercent, animate: false);
         });
     }
@@ -465,7 +488,7 @@ public sealed partial class ViewerWindow : Window
     {
         if (!_ready || _imageWidth <= 0 || _imageHeight <= 0) return;
         RecalculateFit();
-        if (_fitToWindow) FitToWindow();
+        if (_fitToWindow) FitToWindow(animate: FullImage.Opacity != 0);
         else ChangeZoom(_currentPercent, animate: false);
     }
 
@@ -503,7 +526,8 @@ public sealed partial class ViewerWindow : Window
         _updatingZoom = true;
         try
         {
-            ZoomScroll.ChangeView(null, null, (float)target, disableAnimation: !animate);
+            ZoomScroll.ChangeView(fitting ? 0d : null, fitting ? 0d : null,
+                (float)target, disableAnimation: !animate);
             var display = Math.Clamp(_currentPercent, ZoomSlider.Minimum, ZoomSlider.Maximum);
             ZoomSlider.Value = display;
             ZoomLabel.Text = $"{_currentPercent:0}%";
@@ -524,6 +548,9 @@ public sealed partial class ViewerWindow : Window
     private void ZoomScroll_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
     {
         if (!_ready || _updatingZoom || _imageWidth <= 0) return;
+        // An intermediate notification from the old zoom must not replace
+        // the intended fit percentage while a new photo is being fitted.
+        if (FullImage.Opacity == 0 || (_fitToWindow && e.IsIntermediate)) return;
         _currentPercent = ZoomScroll.ZoomFactor * ImageBaseScale * 100;
         _updatingZoom = true;
         try

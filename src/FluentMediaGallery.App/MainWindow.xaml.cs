@@ -101,6 +101,10 @@ public sealed partial class MainWindow : Window
             await LoadSavedViewAsync();
             await LoadPageAsync();
             OperationStatus.Text = "Gotowe. Dodaj folder i uruchom indeksowanie, gdy zechcesz.";
+            // Resume only indexed metadata, never implicitly enumerate the NAS.
+            // A user cancellation stops this run; the next launch can resume.
+            if (_activeOperation is null && (await _database.GetRatingProgressAsync()).Pending > 0)
+                await RunRatingImportAsync(null);
         }
         catch (Exception ex)
         {
@@ -1316,23 +1320,9 @@ public sealed partial class MainWindow : Window
             // It runs in the background, in batches, and can be canceled at any time.
             if (result.Completed)
             {
-                var imported = await Task.Run(async () =>
-                {
-                    int count = 0;
-                    while (true)
-                    {
-                        cts.Token.ThrowIfCancellationRequested();
-                        int step = await _ratingImporter.ImportNextBatchAsync(64, cts.Token, source.Id);
-                        if (step == 0) break;
-                        count += step;
-                        int snapshot = count;
-                        _uiDispatcher.TryEnqueue(() =>
-                            OperationStatus.Text = $"Wczytywanie klasyfikacji: {snapshot:N0} · {source.Root}");
-                    }
-                    return count;
-                }, cts.Token);
-
-                OperationStatus.Text = $"Zindeksowano {result.Discovered:N0} plików i odczytano klasyfikację {imported:N0} plików.";
+                var imported = await ImportRatingsWithProgressAsync(source.Id, cts);
+                OperationStatus.Text = $"Zindeksowano {result.Discovered:N0} plików. " +
+                    RatingImportSummary(imported);
                 await LoadPageAsync();
             }
         }
@@ -1352,29 +1342,48 @@ public sealed partial class MainWindow : Window
     }
 
     private async void ImportRatings_Click(object sender, RoutedEventArgs e)
+        => await RunRatingImportAsync(_selectedSourceId);
+
+    private async Task<RatingImportResult> ImportRatingsWithProgressAsync(long? sourceId,
+        CancellationTokenSource cts)
+    {
+        // Progress<T> is created on the UI thread; ignore delayed callbacks
+        // from a completed/canceled operation.
+        bool reporting = true;
+        var progress = new Progress<RatingImportProgress>(p => _uiDispatcher.TryEnqueue(() =>
+        {
+            if (!reporting || !ReferenceEquals(_activeOperation, cts) || cts.IsCancellationRequested)
+                return;
+            var percent = p.Total > 0 ? 100.0 * p.Checked / p.Total : 100;
+            var eta = p.FilesPerSecond > 0 && p.Remaining / p.FilesPerSecond < 8640000
+                ? TimeSpan.FromSeconds(p.Remaining / p.FilesPerSecond).ToString("g") : "—";
+            OperationStatus.Text = $"Klasyfikacja: {p.Checked:N0}/{p.Total:N0} ({percent:F1}%) · " +
+                $"{p.FilesPerSecond:F0} plików/s · ETA {eta} · wątki {p.Workers} · błędy prób {p.FailedAttempts:N0}";
+        }));
+        try
+        {
+            return await Task.Run(() => _ratingImporter.ImportPendingAsync(sourceId, progress, cts.Token),
+                cts.Token);
+        }
+        finally { reporting = false; }
+    }
+
+    private static string RatingImportSummary(RatingImportResult result) =>
+        result.Remaining == 0
+            ? $"Klasyfikacja zakończona: {result.Imported:N0} nowych odczytów."
+            : $"Klasyfikacja: {result.Imported:N0} nowych odczytów; " +
+              $"{result.Remaining:N0} nadal oczekuje (niedostępne pliki / błędy). Możesz wznowić.";
+
+    private async Task RunRatingImportAsync(long? sourceId)
     {
         if (!_isReady || _activeOperation is not null) return;
         using var cts = new CancellationTokenSource();
         SetOperation(cts, true);
-        OperationStatus.Text = "Odczyt klasyfikacji z plików — bez zapisywania metadanych.";
+        OperationStatus.Text = "Wznawianie klasyfikacji z SQLite — bez zapisywania metadanych.";
         try
         {
-            var total = await Task.Run(async () =>
-            {
-                var counter = 0;
-                while (true)
-                {
-                    cts.Token.ThrowIfCancellationRequested();
-                    var step = await _ratingImporter.ImportNextBatchAsync(64, cts.Token);
-                    if (step == 0) break;
-                    counter += step;
-                    var count = counter;
-                    _uiDispatcher.TryEnqueue(() =>
-                        OperationStatus.Text = $"Odczytano klasyfikacje {count:N0} plików...");
-                }
-                return counter;
-            }, cts.Token);
-            OperationStatus.Text = $"Odczyt klasyfikacji zakończony ({total:N0} plików).";
+            var result = await ImportRatingsWithProgressAsync(sourceId, cts);
+            OperationStatus.Text = RatingImportSummary(result);
             await LoadPageAsync();
         }
         catch (OperationCanceledException)

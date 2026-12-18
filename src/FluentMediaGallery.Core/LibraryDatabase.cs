@@ -581,22 +581,74 @@ public sealed class LibraryDatabase
     }
 
     public async Task<IReadOnlyList<RatingCandidate>> GetPendingRatingsAsync(int limit = 64, CancellationToken ct = default,
-        long? sourceId = null)
+        long? sourceId = null, long afterId = 0, bool includeOffline = false)
     {
         var result = new List<RatingCandidate>();
         await using var connection = await OpenAsync(ct);
         using var cmd = connection.CreateCommand();
         cmd.CommandText = """
-            SELECT m.id,m.path FROM media m JOIN sources s ON m.source_id=s.id
-            WHERE m.rating_checked=0 AND m.missing=0 AND s.is_online=1
+            SELECT m.id,m.path,m.modified_ticks,m.size FROM media m JOIN sources s ON m.source_id=s.id
+            WHERE m.rating_checked=0 AND m.missing=0 AND m.id>$after
+              AND (s.is_online=1 OR $offline=1)
               AND ($source=0 OR m.source_id=$source)
             ORDER BY m.id LIMIT $limit;
             """;
         cmd.Parameters.AddWithValue("$source", sourceId.GetValueOrDefault());
-        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 256));
+        cmd.Parameters.AddWithValue("$after", afterId);
+        cmd.Parameters.AddWithValue("$offline", includeOffline ? 1 : 0);
+        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 1024));
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) result.Add(new RatingCandidate(reader.GetInt64(0), reader.GetString(1)));
+        while (await reader.ReadAsync(ct)) result.Add(new RatingCandidate(reader.GetInt64(0),
+            reader.GetString(1), reader.GetInt64(2), reader.GetInt64(3)));
         return result;
+    }
+
+    public async Task<(long Total, long Pending)> GetRatingProgressAsync(long? sourceId = null,
+        CancellationToken ct = default)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT COUNT(*), COALESCE(SUM(CASE WHEN rating_checked=0 THEN 1 ELSE 0 END),0)
+            FROM media WHERE missing=0 AND ($source=0 OR source_id=$source);
+            """;
+        cmd.Parameters.AddWithValue("$source", sourceId.GetValueOrDefault());
+        await using var row = await cmd.ExecuteReaderAsync(ct);
+        return await row.ReadAsync(ct) ? (row.GetInt64(0), row.GetInt64(1)) : (0L, 0L);
+    }
+
+    // Only successful reads of the same indexed file version may mark it checked.
+    // A concurrent favorite write (rating_checked=1) must not be overwritten.
+    public async Task<int> SaveFileRatingsBatchAsync(IReadOnlyList<RatingReadResult> results,
+        CancellationToken ct = default)
+    {
+        if (results.Count == 0) return 0;
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = (SqliteTransaction)transaction;
+        cmd.CommandText = """
+            UPDATE media SET rating_raw=$rating,rating_checked=1
+            WHERE id=$id AND modified_ticks=$modified AND size=$size
+              AND missing=0 AND rating_checked=0;
+            """;
+        var id = cmd.Parameters.Add("$id", SqliteType.Integer);
+        var modified = cmd.Parameters.Add("$modified", SqliteType.Integer);
+        var size = cmd.Parameters.Add("$size", SqliteType.Integer);
+        var rating = cmd.Parameters.Add("$rating", SqliteType.Integer);
+        cmd.Prepare();
+        int updated = 0;
+        foreach (var result in results)
+        {
+            ct.ThrowIfCancellationRequested();
+            id.Value = result.Candidate.Id;
+            modified.Value = result.Candidate.ModifiedUtcTicks;
+            size.Value = result.Candidate.Size;
+            rating.Value = result.Rating.HasValue ? result.Rating.Value : DBNull.Value;
+            updated += await cmd.ExecuteNonQueryAsync(ct);
+        }
+        await transaction.CommitAsync(ct);
+        return updated;
     }
 
     public async Task SaveFileRatingAsync(long mediaId, int? rating, CancellationToken ct = default)

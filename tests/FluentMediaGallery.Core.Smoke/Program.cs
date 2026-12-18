@@ -42,6 +42,54 @@ try
     File.WriteAllText(Path.Combine(root, "one.jpg"), "fixture");
     File.WriteAllText(Path.Combine(root, "two.mkv"), "fixture");
 
+    // Independent synthetic import database: the first 256 files are
+    // inaccessible while later files are readable. No physical media writes.
+    var ratingRoot = Path.Combine(temp, "RatingFixtures");
+    Directory.CreateDirectory(ratingRoot);
+    var ratingDb = new LibraryDatabase(Path.Combine(temp, "ratings", "library.sqlite"));
+    await ratingDb.InitializeAsync();
+    var ratingSource = await ratingDb.AddSourceAsync(ratingRoot);
+    var fixtures = Enumerable.Range(0, 300).Select(i =>
+        new MediaFile(Path.Combine(ratingRoot, $"rating-{i:D4}.jpg"),
+            $"rating-{i:D4}.jpg", MediaKind.Photo, 100, 1000)).ToArray();
+    await ratingDb.UpsertBatchAsync(ratingSource.Id, 1, fixtures);
+    await ratingDb.SetSourceStateAsync(ratingSource.Id, true, null, true);
+    var firstImport = new RatingImportService(ratingDb, path =>
+        (int.Parse(Path.GetFileNameWithoutExtension(path)[7..]) >= 256, (int?)75));
+    var interrupted = await firstImport.ImportPendingAsync(ratingSource.Id);
+    Check(interrupted.Imported == 44 && interrupted.Remaining == 256,
+        "an entirely failed first chunk does not block later ratings");
+    var resumedDb = new LibraryDatabase(ratingDb.DatabasePath);
+    await resumedDb.InitializeAsync();
+    Check((await resumedDb.GetRatingProgressAsync(ratingSource.Id)).Pending == 256,
+        "rating progress persists across database reopen");
+    int reads = 0;
+    var resumed = new RatingImportService(resumedDb, _ =>
+    {
+        Interlocked.Increment(ref reads);
+        return (true, (int?)null); // successfully read, but unrated
+    });
+    var finished = await resumed.ImportPendingAsync(ratingSource.Id);
+    Check(finished.Imported == 256 && finished.Remaining == 0 && reads == 256,
+        "resumed import reads only unchecked records, including unrated files");
+    Check((await resumedDb.GetPageAsync(0, 300, favoritesOnly: true)).Count == 44,
+        "existing four-star import is preserved");
+    var oldFixture = fixtures[0];
+    await resumedDb.UpsertBatchAsync(ratingSource.Id, 2,
+        new[] { oldFixture with { LastWriteUtcTicks = 2000 } });
+    var newCandidate = (await resumedDb.GetPendingRatingsAsync(sourceId: ratingSource.Id)).Single();
+    Check(await resumedDb.SaveFileRatingsBatchAsync(new[]
+    {
+        new RatingReadResult(newCandidate with { ModifiedUtcTicks = 1000 }, 99)
+    }) == 0, "stale rating read cannot overwrite newer file version");
+    await resumedDb.SetFavoriteOverrideAsync(newCandidate.Id, true);
+    await resumedDb.CompleteFavoriteFileWriteAsync(newCandidate.Id, true, 99);
+    Check(await resumedDb.SaveFileRatingsBatchAsync(new[]
+    {
+        new RatingReadResult(newCandidate, 1)
+    }) == 0 && (await resumedDb.GetByIdAsync(newCandidate.Id))?.FileRating == 99,
+        "background rating import cannot overwrite a completed favorite write");
+
     var scanner = new DirectoryIndexer(database);
     var scan = await scanner.ScanAsync(source);
     Check(scan.Completed && scan.Discovered == 2, "initial scan stores photo and video");

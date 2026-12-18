@@ -27,7 +27,11 @@ public sealed record MediaFile(
 /// <summary>Dimensions captured from a source header; only persisted for matching indexed file version.</summary>
 public sealed record MediaDimension(long Id, long ModifiedUtcTicks, long Size, int Width, int Height);
 
-public sealed record RatingCandidate(long Id, string Path);
+public sealed record RatingCandidate(long Id, string Path, long ModifiedUtcTicks = 0, long Size = 0);
+public sealed record RatingReadResult(RatingCandidate Candidate, int? Rating);
+public sealed record RatingImportProgress(long Total, long Checked, long Imported, long Remaining,
+    long FailedAttempts, double FilesPerSecond, int Workers);
+public sealed record RatingImportResult(long Imported, long Remaining, long FailedAttempts);
 public sealed record FavoriteWriteCandidate(long Id, string Path, bool Favorite);
 public sealed record RatingWriteResult(bool Success, int? PersistedRating, string? Error);
 public sealed record FavoriteUpdateResult(long MediaId, bool IsFavorite, bool StoredInFile, string? Error);

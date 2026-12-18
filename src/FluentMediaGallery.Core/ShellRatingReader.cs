@@ -14,33 +14,40 @@ public sealed class ShellRatingReader
     private static readonly PropertyKey RatingKey = new(new Guid("64440492-4C8B-11D1-8B70-080036B11A03"), 9);
     private static readonly PropertyKey SimpleRatingKey = new(new Guid("A09F084E-AD41-489F-8076-AA5BE3082BCA"), 100);
 
-    public int? TryRead(string path)
+    public int? TryRead(string path) => ReadForImport(path).Rating;
+
+    // Success with null means a readable property store contains no rating.
+    // A failed property store / network request is NOT an unrated file.
+    public (bool Success, int? Rating) ReadForImport(string path)
     {
-        if (!OperatingSystem.IsWindows() || !File.Exists(path)) return null;
+        if (!OperatingSystem.IsWindows() || !File.Exists(path)) return (false, null);
         IPropertyStore? store = null;
         try
         {
             var iid = typeof(IPropertyStore).GUID;
             var hr = SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 0, ref iid, out store);
-            if (hr < 0 || store is null) return null;
+            if (hr < 0 || store is null) return (false, null);
 
-            var rating = TryGetUInt(store, RatingKey);
-            if (rating is >= 0 and <= 99) return rating;
-            var simple = TryGetUInt(store, SimpleRatingKey);
-            return simple switch { 1 => 1, 2 => 25, 3 => 50, 4 => 75, 5 => 99, _ => null };
+            var rating = TryGetUInt(store, RatingKey, out var rawRead);
+            if (rating is >= 0 and <= 99) return (true, rating);
+            var simple = TryGetUInt(store, SimpleRatingKey, out var simpleRead);
+            var converted = simple switch { 1 => 1, 2 => 25, 3 => 50, 4 => 75, 5 => 99, _ => (int?)null };
+            return converted.HasValue ? (true, converted) : (rawRead && simpleRead, null);
         }
-        catch (COMException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
-        catch (IOException) { return null; }
+        catch (COMException) { return (false, null); }
+        catch (UnauthorizedAccessException) { return (false, null); }
+        catch (IOException) { return (false, null); }
         finally { if (store is not null) Marshal.ReleaseComObject(store); }
     }
 
-    private static int? TryGetUInt(IPropertyStore store, PropertyKey key)
+    private static int? TryGetUInt(IPropertyStore store, PropertyKey key, out bool completed)
     {
         var variant = default(PropVariant);
         try
         {
             var hr = store.GetValue(ref key, out variant);
+            // A property missing from an otherwise accessible store is not an I/O failure.
+            completed = hr >= 0 || hr == unchecked((int)0x80070490);
             if (hr < 0) return null;
             return variant.Type switch
             {
