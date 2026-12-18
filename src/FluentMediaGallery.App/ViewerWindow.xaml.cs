@@ -289,8 +289,7 @@ public sealed partial class ViewerWindow : Window
         element.SetMediaPlayer(player);
         element.TransportControls = new MediaTransportControls
         {
-            IsSeekBarVisible = true,
-            IsFullWindowButtonVisible = false
+            IsSeekBarVisible = true
         };
         element.AreTransportControlsEnabled = true;
         VideoHost.Children.Add(element);

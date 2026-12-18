@@ -44,12 +44,10 @@ public sealed partial class MainWindow : Window
     private bool _loadingMore;
     private bool _suppressScrollPaging;
     private bool _resizingSidebar;
-    private bool _updatingTimeline;
     private bool _timelineDragging;
     private double _timelineDragFraction;
     private int _timelineSeekVersion;
     private bool _pagingBoundaryArmed = true;
-    private bool _lastPageWasBackward;
     private CancellationTokenSource? _dimensionProbeCancellation;
 
     private long _timelineMinTicks;
@@ -186,7 +184,7 @@ public sealed partial class MainWindow : Window
     {
         if (_selectedFolderPath is not null)
         {
-            HeaderTitle.Text = Path.GetFileName(_selectedFolderPath.TrimEnd('\\'));
+            HeaderTitle.Text = System.IO.Path.GetFileName(_selectedFolderPath.TrimEnd('\\'));
             return;
         }
         var selected = _sources.FirstOrDefault(s => s.Source.Id == _selectedSourceId);

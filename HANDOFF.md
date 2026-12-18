@@ -1,6 +1,6 @@
 # FluentMediaGallery — HANDOFF
 
-**Last handoff update:** 2026-12-18 — resumable parallel rating import and photo fit reset. Read the newest section at END; older sections describe historical state. Read this file and AGENTS.md at the start of EVERY chat, and update both when a decision changes. This is a living status/history file. Do not claim unrun tests passed.
+**Last handoff update:** 2026-12-18 — Dominator compile fixes for WinUI transport controls and Path. Read the newest section at END; older sections describe historical state. Read this file and AGENTS.md at the start of EVERY chat, and update both when a decision changes. This is a living status/history file. Do not claim unrun tests passed.
 
 ## Repository and working environment
 
@@ -340,3 +340,11 @@ NEXT STEPS:
 - Viewer resets native zoom factor and both offsets BEFORE loading a new photo, invalidates old geometry before ViewChanged, measures new layout, then explicitly applies nonanimated fit with zero offsets. Photo is hidden during bounded retry (up to 8 x 25 ms), guarded by current load ticket and bitmap identity. Existing user zoom, pan, filmstrip and video behavior retained. Actual WinUI render needs Dominator validation; unusual images below the existing minimum zoom range are still a limitation.
 - Validation: executed exact new SQL in isolated SQLite with 300 synthetic records and verified keyset progression past 256 failed rows, offline filtering, persistent checked/null ratings, stale file and completed favorite-write guards (PASS). Added Core.Smoke synthetic importer tests for first failed chunk, resume/reopen, avoiding duplicate reads, preservation of 44 four-star items and write guards; .NET SDK not available in Linux workspace so these tests and WinUI compilation NOT EXECUTED here. No Actions.
 - Next: close preview windows, make an optional copy of the SQLite DB and WAL/SHM while closed, use USER scripts/Build-WinUIPreview.ps1 then run Core.Smoke and open app. Existing import should resume with saved count without scanning NAS again; compare rate with 44–88 files/s prior baseline. Test cancel and reopen, brief NAS outage on test source, and 300–500% photo → wheel/arrow → fitted next photo in both directions. Report compile errors or speed/ETA and remaining failed reads. Performance settings UI and per-source tuning are not part of this batch; adaptivity is internal.
+
+
+## 2026-12-18 02:30 Europe/Warsaw — Dominator build feedback and compilation hotfix
+
+- User provided real Dominator output at develop 350538fcde4a15e8a5a26427b2d360608b046a63. Git fast-forward PASS; SQLite backup created (PreRatingImport_20261218_023038); .NET SDK 10.0.405 restore PASS; Core Release x64 compiled successfully. WinUI App build FAILED before smoke tests or launch.
+- Primary compile errors: ViewerWindow.xaml.cs(293) CS0117: MediaTransportControls in the installed Microsoft.WindowsAppSDK.WinUI 2.6.5 does not expose IsFullWindowButtonVisible. MainWindow.xaml.cs(189) CS0104: Path ambiguous between System.IO.Path and Microsoft.UI.Xaml.Shapes.Path. Also unused-field CS0169 warnings and XAML WMC1509/WMC9999; XAML diagnostics may be secondary to the C# failures, not yet proven.
+- Hotfix removes the unavailable IsFullWindowButtonVisible initializer (native control defaults now govern its fullscreen affordance; no custom fullscreen support added), explicitly qualifies System.IO.Path.GetFileName, removes the two unused fields. No dependency, rating behavior, DB, or schema changes.
+- Static source checks confirm both reported C# error sites addressed. New hotfix not built or runtime-tested yet. Rerun USER scripts/Build-WinUIPreview.ps1, then Core.Smoke, then launch only after success. No repeat SQLite backup necessary for this narrow fix unless desired; retain the backup already made. Don't delete bin/obj or reinstall SDK; if WMC9999 persists after source errors are gone, investigate exact XAML diagnostic.
