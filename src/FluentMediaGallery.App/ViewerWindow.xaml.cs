@@ -11,6 +11,11 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics.Imaging;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using Windows.Foundation;
+using PointerDeviceType = Microsoft.UI.Input.PointerDeviceType;
+using Pointer = Microsoft.UI.Xaml.Input.Pointer;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace FluentMediaGallery.App;
@@ -61,6 +66,15 @@ public sealed partial class ViewerWindow : Window
     private Storyboard? _detailsAnimation;
     private Storyboard? _imageSlide;
     private int _slideDirection;
+    private bool _isVideo;
+    private MediaPlayerElement? _videoElement;
+    private MediaPlayer? _videoPlayer;
+    private MediaSource? _videoSource;
+    private string _videoFormat = "";
+    private Pointer? _panPointer;
+    private Point _panLastPoint;
+    private double _panTargetX;
+    private double _panTargetY;
 
     public ViewerWindow(LibraryDatabase database, FavoritesService favorites,
         ShellThumbnailCache thumbnailCache, GalleryViewContext context, Action onFavoriteChanged)
@@ -86,7 +100,23 @@ public sealed partial class ViewerWindow : Window
             new PointerEventHandler(Viewer_MouseWheel), true);
 
         this.AppWindow.Resize(new Windows.Graphics.SizeInt32 { Width = 1440, Height = 920 });
-        this.Closed += (_, _) => { ++_loadVersion; _ready = false; };
+        FullImage.AddHandler(UIElement.PointerPressedEvent,
+            new PointerEventHandler(PhotoPan_Pressed), true);
+        FullImage.AddHandler(UIElement.PointerMovedEvent,
+            new PointerEventHandler(PhotoPan_Moved), true);
+        FullImage.AddHandler(UIElement.PointerReleasedEvent,
+            new PointerEventHandler(PhotoPan_Released), true);
+        FullImage.AddHandler(UIElement.PointerCanceledEvent,
+            new PointerEventHandler(PhotoPan_Canceled), true);
+        FullImage.AddHandler(UIElement.PointerCaptureLostEvent,
+            new PointerEventHandler(PhotoPan_Canceled), true);
+        this.Closed += (_, _) =>
+        {
+            ++_loadVersion;
+            _ready = false;
+            try { EndPhotoPan(); }
+            finally { StopVideo(); }
+        };
     }
 
     public async Task OpenAtAsync(long offset)
@@ -98,7 +128,9 @@ public sealed partial class ViewerWindow : Window
         ZoomLabel.Text = "—%";
         if (_total > 0) await ShowCurrentAsync();
         else ImageMessage.Text = "Brak plików w wybranym widoku.";
-        PreviousButton.Focus(FocusState.Programmatic);
+        if (!_ready) return;
+        if (_isVideo) _videoElement?.Focus(FocusState.Programmatic);
+        else PreviousButton.Focus(FocusState.Programmatic);
     }
 
     private async Task ShowCurrentAsync()
@@ -135,6 +167,10 @@ public sealed partial class ViewerWindow : Window
         finally { _suppressFilmstrip = false; }
 
         var media = _currentPage[localIndex].Entry;
+        // A metadata-only refresh (e.g. toggling the heart) must not restart
+        // the currently playing video or lose its playback position.
+        bool keepVideo = media.Kind == MediaKind.Video && _selectedMediaId == media.Id &&
+            _videoPlayer is not null;
         _selectedMediaId = media.Id;
         FileTitle.Text = media.Name;
         ContextTitle.Text = $"{_offset + 1:N0} / {_total:N0} · {GetContextLabel()} · {_context.SortKey}";
@@ -154,10 +190,19 @@ public sealed partial class ViewerWindow : Window
         DetailsPathText.Text = media.FullPath;
         var extension = Path.GetExtension(media.FullPath).TrimStart('.').ToUpperInvariant();
         var format = extension is "JPEG" or "JPE" ? "JPG" : extension;
+        if (keepVideo) return;
+        EndPhotoPan();
+        StopVideo();
+        _isVideo = media.Kind == MediaKind.Video;
+        ZoomScroll.Visibility = _isVideo ? Visibility.Collapsed : Visibility.Visible;
+        VideoHost.Visibility = _isVideo ? Visibility.Visible : Visibility.Collapsed;
+        PhotoZoomControls.Visibility = _isVideo ? Visibility.Collapsed : Visibility.Visible;
+        ImageMessage.VerticalAlignment = _isVideo ? VerticalAlignment.Center : VerticalAlignment.Bottom;
         Status.Text = format + " · wczytywanie wymiarów…";
         DetailsDimensionsText.Text = "Wymiary: wczytywanie…";
         ImageMessage.Text = "";
         FullImage.Source = null;
+        ZoomScroll.ChangeView(0, 0, null, disableAnimation: true);
         LoadingIndicator.IsActive = true;
         _imageWidth = 0;
         _imageHeight = 0;
@@ -166,46 +211,12 @@ public sealed partial class ViewerWindow : Window
 
         try
         {
-            if (media.Kind == MediaKind.Video)
+            if (_isVideo)
             {
-                var thumbPath = await _thumbnailCache.GetOrCreateAsync(media);
+                var movie = await StorageFile.GetFileFromPathAsync(media.FullPath);
                 if (ticket != _loadVersion || !_ready) return;
-                if (thumbPath is null)
-                {
-                    ImageMessage.Text = "Film — brak miniaturki. Odtwarzacz zostanie dodany później.";
-                }
-                else
-                {
-                    var file = await StorageFile.GetFileFromPathAsync(thumbPath);
-                    using var stream = await file.OpenReadAsync();
-                    var image = new BitmapImage();
-                    await image.SetSourceAsync(stream);
-                    if (ticket != _loadVersion || !_ready) return;
-                    FullImage.Source = image;
-                    SetImageFitDimensions(image);
-                    SlidePhotoFromSide();
-                    ImageMessage.Text = "Film — podgląd klatki; odtwarzacz wideo jest jeszcze w przygotowaniu.";
-                }
-                if (ticket == _loadVersion && _ready)
-                {
-                    try
-                    {
-                        var movie = await StorageFile.GetFileFromPathAsync(media.FullPath);
-                        var props = await movie.Properties.GetVideoPropertiesAsync();
-                        if (ticket == _loadVersion && _ready && props.Width > 0 && props.Height > 0)
-                        {
-                            Status.Text = $"{props.Width:N0} × {props.Height:N0} px  ·  {format}";
-                            DetailsDimensionsText.Text = $"Wymiary: {props.Width:N0} × {props.Height:N0} px";
-                        }
-                        else if (ticket == _loadVersion && _ready)
-                            Status.Text = format + " · film";
-                    }
-                    catch (Exception)
-                    {
-                        if (ticket == _loadVersion && _ready)
-                            Status.Text = format + " · film";
-                    }
-                }
+                _slideDirection = 0;
+                StartVideo(movie, format);
                 return;
             }
 
@@ -240,13 +251,171 @@ public sealed partial class ViewerWindow : Window
         catch (Exception ex)
         {
             if (ticket == _loadVersion && _ready)
+            {
+                StopVideo();
                 ImageMessage.Text = "Nie można otworzyć: " + ex.Message;
+                if (_isVideo) Status.Text = format + " · błąd odtwarzania";
+            }
         }
         finally
         {
-            if (ticket == _loadVersion)
+            // Video loading completes via MediaOpened/MediaFailed, not merely
+            // when the source has been assigned to the asynchronous decoder.
+            if (ticket == _loadVersion && _ready && _videoPlayer is null)
                 LoadingIndicator.IsActive = false;
         }
+    }
+
+    private void StartVideo(StorageFile file, string format)
+    {
+        _videoFormat = format;
+        _videoSource = MediaSource.CreateFromStorageFile(file);
+        var player = new MediaPlayer();
+        _videoPlayer = player;
+        player.MediaOpened += Video_MediaOpened;
+        player.MediaFailed += Video_MediaFailed;
+
+        var element = new MediaPlayerElement
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Stretch = Stretch.Uniform
+        };
+        _videoElement = element;
+        element.SetMediaPlayer(player);
+        element.TransportControls = new MediaTransportControls
+        {
+            IsSeekBarVisible = true,
+            IsFullWindowButtonVisible = false
+        };
+        element.AreTransportControlsEnabled = true;
+        VideoHost.Children.Add(element);
+        element.AutoPlay = true;
+        element.Source = _videoSource;
+        Status.Text = format + " · film";
+        element.Focus(FocusState.Programmatic);
+    }
+
+    private void Video_MediaOpened(MediaPlayer sender, object args)
+    {
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (!_ready || !ReferenceEquals(sender, _videoPlayer)) return;
+            LoadingIndicator.IsActive = false;
+            var session = sender.PlaybackSession;
+            var width = session.NaturalVideoWidth;
+            var height = session.NaturalVideoHeight;
+            var duration = session.NaturalDuration;
+            Status.Text = width > 0 && height > 0
+                ? $"{width:N0} × {height:N0} px  ·  {_videoFormat}"
+                : _videoFormat + " · film";
+            DetailsDimensionsText.Text = width > 0 && height > 0
+                ? $"Wymiary: {width:N0} × {height:N0} px"
+                : "Wymiary: niedostępne";
+            if (duration > TimeSpan.Zero)
+                DetailsDimensionsText.Text += $" · {duration:c}";
+        });
+    }
+
+    private void Video_MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+    {
+        var message = args.ErrorMessage;
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (!_ready || !ReferenceEquals(sender, _videoPlayer)) return;
+            StopVideo();
+            LoadingIndicator.IsActive = false;
+            Status.Text = _videoFormat + " · błąd odtwarzania";
+            DetailsDimensionsText.Text = "Wymiary: niedostępne";
+            ImageMessage.Text = "Nie można odtworzyć filmu. Sprawdź dostęp do pliku i kodeki Windows. " + message;
+        });
+    }
+
+    private void StopVideo()
+    {
+        var player = _videoPlayer;
+        var element = _videoElement;
+        var source = _videoSource;
+        // Invalidate queued callbacks before stopping/releasing the decoder.
+        _videoPlayer = null;
+        _videoElement = null;
+        _videoSource = null;
+        if (player is not null)
+        {
+            player.MediaOpened -= Video_MediaOpened;
+            player.MediaFailed -= Video_MediaFailed;
+            TryReleaseVideo(() => player.Pause());
+        }
+        if (element is not null)
+        {
+            TryReleaseVideo(() => element.Source = null);
+            TryReleaseVideo(() => VideoHost.Children.Remove(element));
+        }
+        if (player is not null) TryReleaseVideo(player.Dispose);
+        if (source is not null) TryReleaseVideo(source.Dispose);
+    }
+
+    private static void TryReleaseVideo(Action release)
+    {
+        try { release(); }
+        catch (Exception ex) { Debug.WriteLine("Video cleanup: " + ex.Message); }
+    }
+
+    private void PhotoPan_Pressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_ready || _isVideo || FullImage.Source is null || _panPointer is not null ||
+            e.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
+            (ZoomScroll.ScrollableWidth <= 0.5 && ZoomScroll.ScrollableHeight <= 0.5))
+            return;
+
+        var point = e.GetCurrentPoint(ZoomScroll);
+        if (!point.Properties.IsLeftButtonPressed || !FullImage.CapturePointer(e.Pointer)) return;
+        _panPointer = e.Pointer;
+        _panLastPoint = point.Position;
+        _panTargetX = ZoomScroll.HorizontalOffset;
+        _panTargetY = ZoomScroll.VerticalOffset;
+        e.Handled = true;
+    }
+
+    private void PhotoPan_Moved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_panPointer?.PointerId != e.Pointer.PointerId) return;
+        var point = e.GetCurrentPoint(ZoomScroll);
+        if (!point.Properties.IsLeftButtonPressed)
+        {
+            EndPhotoPan();
+            return;
+        }
+
+        // Pointer coordinates stay relative to the stationary viewport, not
+        // the image being moved; accumulated targets avoid asynchronous lag.
+        _panTargetX = Math.Clamp(_panTargetX + _panLastPoint.X - point.Position.X,
+            0, ZoomScroll.ScrollableWidth);
+        _panTargetY = Math.Clamp(_panTargetY + _panLastPoint.Y - point.Position.Y,
+            0, ZoomScroll.ScrollableHeight);
+        _panLastPoint = point.Position;
+        ZoomScroll.ChangeView(_panTargetX, _panTargetY, null, disableAnimation: true);
+        e.Handled = true;
+    }
+
+    private void PhotoPan_Released(object sender, PointerRoutedEventArgs e)
+    {
+        if (_panPointer?.PointerId != e.Pointer.PointerId ||
+            e.GetCurrentPoint(ZoomScroll).Properties.IsLeftButtonPressed) return;
+        EndPhotoPan();
+        e.Handled = true;
+    }
+
+    private void PhotoPan_Canceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (_panPointer?.PointerId == e.Pointer.PointerId) EndPhotoPan();
+    }
+
+    private void EndPhotoPan()
+    {
+        var pointer = _panPointer;
+        _panPointer = null; // Release can itself raise PointerCaptureLost.
+        if (pointer is not null) FullImage.ReleasePointerCapture(pointer);
     }
 
     private string GetContextLabel()
@@ -399,6 +568,8 @@ public sealed partial class ViewerWindow : Window
         _navigating = true;
         try
         {
+            EndPhotoPan();
+            StopVideo();
             _slideDirection = direction;
             _offset = next;
             await ShowCurrentAsync();
@@ -554,6 +725,8 @@ public sealed partial class ViewerWindow : Window
         if (index < 0) return;
         var requested = (_offset / PageSize) * PageSize + index;
         if (requested == _offset || requested >= _total) return;
+        EndPhotoPan();
+        StopVideo();
         _slideDirection = requested > _offset ? 1 : -1;
         _offset = requested;
         await ShowCurrentAsync();
@@ -631,6 +804,10 @@ public sealed partial class ViewerWindow : Window
     private void Viewer_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (!_ready) return;
+        // Let native transport controls consume their own keyboard input.
+        if (_isVideo && e.Key != VirtualKey.Escape &&
+            (e.Handled || ((e.Key is VirtualKey.Left or VirtualKey.Right) &&
+                IsInsideVideo(e.OriginalSource as DependencyObject)))) return;
         switch (e.Key)
         {
             case VirtualKey.Escape:
@@ -677,6 +854,16 @@ public sealed partial class ViewerWindow : Window
         }
     }
 
+    private bool IsInsideVideo(DependencyObject? element)
+    {
+        while (element is UIElement)
+        {
+            if (ReferenceEquals(element, VideoHost)) return true;
+            element = VisualTreeHelper.GetParent(element);
+        }
+        return false;
+    }
+
     private static bool ControlPressed()
     {
         var state = Microsoft.UI.Input.InputKeyboardSource
@@ -686,7 +873,8 @@ public sealed partial class ViewerWindow : Window
 
     private void Viewer_MouseWheel(object sender, PointerRoutedEventArgs e)
     {
-        if (!_ready) return;
+        if (!_ready || _isVideo) return;
+        if (_panPointer is not null) { e.Handled = true; return; }
         var delta = e.GetCurrentPoint(PhotoSurface).Properties.MouseWheelDelta;
         if (delta != 0)
         {

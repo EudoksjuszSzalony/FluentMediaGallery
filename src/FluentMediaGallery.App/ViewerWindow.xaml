@@ -73,9 +73,11 @@
                 <Image x:Name="FullImage" Stretch="Fill"
                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </ScrollViewer>
-            <ProgressRing Grid.Column="0" x:Name="LoadingIndicator" Width="52" Height="52"
+            <Grid Grid.Column="0" x:Name="VideoHost" Background="Black"
+                  Visibility="Collapsed"/>
+            <ProgressRing Grid.Column="0" IsHitTestVisible="False" x:Name="LoadingIndicator" Width="52" Height="52"
                           IsActive="False" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            <TextBlock Grid.Column="0" x:Name="ImageMessage" Foreground="White" FontSize="13"
+            <TextBlock Grid.Column="0" x:Name="ImageMessage" IsHitTestVisible="False" Foreground="White" FontSize="13"
                        TextAlignment="Center" TextWrapping="Wrap"
                        VerticalAlignment="Bottom" HorizontalAlignment="Center"
                        Margin="20" MaxWidth="800"/>
@@ -116,10 +118,6 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="170"/>
-                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14"
                         VerticalAlignment="Center" Margin="3,0,9,0">
@@ -129,21 +127,30 @@
                 <TextBlock x:Name="FileSizeLabel" Text="" FontSize="12"
                            Foreground="#9FA9B6" VerticalAlignment="Center"/>
             </StackPanel>
-            <Button Grid.Column="1" x:Name="ZoomModeButton" Content="Dopasuj"
-                    Click="ZoomModeButton_Click" Padding="8,0" Height="28" MinHeight="0"
-                    ToolTipService.ToolTip="Przełącz między dopasowaniem do okna i 100% oryginału"/>
-            <Button Grid.Column="2" Content="−" FontSize="17" Click="ZoomOut_Click"
-                    Padding="7,0" Height="28" MinHeight="0"/>
-            <TextBlock Grid.Column="3" x:Name="ZoomLabel" Text="—"
-                       FontSize="11" Foreground="White" Width="48"
-                       VerticalAlignment="Center" TextAlignment="Center"/>
-            <Slider Grid.Column="4" x:Name="ZoomSlider" Minimum="5" Maximum="500"
-                    StepFrequency="1" Value="100" VerticalAlignment="Center"
-                    Height="28" MinHeight="0"
-                    ValueChanged="ZoomSlider_ValueChanged"
-                    AutomationProperties.Name="Powiększenie w procentach oryginalnego obrazu"/>
-            <Button Grid.Column="5" Content="+" FontSize="17" Click="ZoomIn_Click"
-                    Padding="7,0" Height="28" MinHeight="0"/>
+            <Grid Grid.Column="1" x:Name="PhotoZoomControls" ColumnSpacing="4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="170"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Button Grid.Column="0" x:Name="ZoomModeButton" Content="Dopasuj"
+                        Click="ZoomModeButton_Click" Padding="8,0" Height="28" MinHeight="0"
+                        ToolTipService.ToolTip="Przełącz między dopasowaniem do okna i 100% oryginału"/>
+                <Button Grid.Column="1" Content="−" FontSize="17" Click="ZoomOut_Click"
+                        Padding="7,0" Height="28" MinHeight="0"/>
+                <TextBlock Grid.Column="2" x:Name="ZoomLabel" Text="—"
+                           FontSize="11" Foreground="White" Width="48"
+                           VerticalAlignment="Center" TextAlignment="Center"/>
+                <Slider Grid.Column="3" x:Name="ZoomSlider" Minimum="5" Maximum="500"
+                        StepFrequency="1" Value="100" VerticalAlignment="Center"
+                        Height="28" MinHeight="0"
+                        ValueChanged="ZoomSlider_ValueChanged"
+                        AutomationProperties.Name="Powiększenie w procentach oryginalnego obrazu"/>
+                <Button Grid.Column="4" Content="+" FontSize="17" Click="ZoomIn_Click"
+                        Padding="7,0" Height="28" MinHeight="0"/>
+            </Grid>
         </Grid>
 
         <Border Grid.Row="2" x:Name="FilmstripBorder" Background="#202226"
