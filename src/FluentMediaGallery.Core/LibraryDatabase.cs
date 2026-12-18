@@ -23,11 +23,19 @@ public sealed class LibraryDatabase
             Cache = SqliteCacheMode.Default,
             Pooling = true
         }.ToString());
-        await connection.OpenAsync(cancellationToken);
-        using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
-        await pragma.ExecuteNonQueryAsync(cancellationToken);
-        return connection;
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            using var pragma = connection.CreateCommand();
+            pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+            await pragma.ExecuteNonQueryAsync(cancellationToken);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
     }
 
     public async Task InitializeAsync(CancellationToken ct = default)
@@ -135,10 +143,10 @@ public sealed class LibraryDatabase
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new ArgumentException("Folder path cannot be empty.", nameof(path));
-        var full = Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim()));
-        if (!Path.IsPathFullyQualified(full))
+        var expanded = Environment.ExpandEnvironmentVariables(path.Trim());
+        if (!Path.IsPathFullyQualified(expanded))
             throw new ArgumentException("Folder must be an absolute path.", nameof(path));
-        return Path.TrimEndingDirectorySeparator(full);
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(expanded));
     }
 
     private static bool IsSameOrDescendant(string path, string root)
@@ -230,9 +238,7 @@ public sealed class LibraryDatabase
 
     public async Task<LibrarySource> AddSourceAsync(string sourcePath, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(sourcePath)) throw new ArgumentException("Source path cannot be empty.");
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
-            Environment.ExpandEnvironmentVariables(sourcePath.Trim())));
+        var root = NormalizeFolder(sourcePath);
         await using var connection = await OpenAsync(ct);
         using (var command = connection.CreateCommand())
         {
@@ -477,6 +483,38 @@ public sealed class LibraryDatabase
                 reader.GetInt64(10), reader.GetInt32(11), reader.GetInt32(12)));
         }
         return result;
+    }
+
+    // Find a clicked media item after a concurrent import changed the sort order.
+    // Used only when its cached absolute offset no longer points at that ID.
+    public async Task<long?> GetOffsetForMediaIdAsync(long mediaId,
+        bool favoritesOnly = false, string? search = null, long? sourceId = null,
+        string? folderPath = null, string? sortKey = null, CancellationToken ct = default)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            WITH ordered AS (
+                SELECT id, ROW_NUMBER() OVER (ORDER BY SORT_EXPRESSION) - 1 AS position
+                FROM media WHERE missing=0
+                    AND ($source=0 OR source_id=$source)
+                    AND ($folder='' OR path LIKE $folder ESCAPE '\')
+                    AND ($favorites=0 OR COALESCE(favorite_override,
+                        CASE WHEN rating_raw BETWEEN 63 AND 99 THEN 1 ELSE 0 END)=1)
+                    AND ($search='' OR file_name LIKE $search ESCAPE '\')
+            )
+            SELECT position FROM ordered WHERE id=$id;
+            """.Replace("SORT_EXPRESSION", ResolveOrderBy(sortKey), StringComparison.Ordinal);
+        cmd.Parameters.AddWithValue("$id", mediaId);
+        cmd.Parameters.AddWithValue("$source", sourceId.GetValueOrDefault());
+        cmd.Parameters.AddWithValue("$folder", folderPath is null ? "" :
+            EscapeLike(NormalizeFolder(folderPath).TrimEnd(Path.DirectorySeparatorChar) +
+            Path.DirectorySeparatorChar) + "%");
+        cmd.Parameters.AddWithValue("$favorites", favoritesOnly ? 1 : 0);
+        cmd.Parameters.AddWithValue("$search", string.IsNullOrWhiteSpace(search) ? "" :
+            "%" + EscapeLike(search) + "%");
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return result is long position ? position : null;
     }
 
     public async Task<MediaEntry?> GetByIdAsync(long mediaId, CancellationToken ct = default)
@@ -764,3 +802,4 @@ public sealed class LibraryDatabase
         return (long)(await cmd.ExecuteScalarAsync(ct) ?? 0L);
     }
 }
+

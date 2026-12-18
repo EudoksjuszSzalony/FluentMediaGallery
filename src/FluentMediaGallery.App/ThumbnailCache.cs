@@ -38,9 +38,10 @@ public sealed class ShellThumbnailCache
         try
         {
             if (File.Exists(destination)) return destination;
-            if (!File.Exists(item.FullPath)) return null;
-
-            var result = await Task.Run(() => ExtractAndSave(item.FullPath, subfolder, destination), ct)
+            // WaitAsync can complete synchronously on the UI thread.
+            // Even File.Exists on a disconnected UNC path can block for seconds.
+            var result = await Task.Run(() => File.Exists(item.FullPath)
+                ? ExtractAndSave(item.FullPath, subfolder, destination) : null, ct)
                 .ConfigureAwait(false);
             if (result is not null && Interlocked.Increment(ref _created) % 128 == 0)
                 _ = Task.Run(TrimCacheBestEffort);
@@ -97,12 +98,18 @@ public sealed class ShellThumbnailCache
         if (!_pruneGuard.Wait(0)) return;
         try
         {
-            if (!Directory.Exists(CacheRoot)) return;
+            if (!Directory.Exists(CacheRoot) ||
+                (File.GetAttributes(CacheRoot) & FileAttributes.ReparsePoint) != 0) return;
 
-            // Never delete outside this dedicated generated-thumbnail folder.
+            // Never descend into junctions or symbolic links in the cache.
             var prefix = Path.GetFullPath(CacheRoot).TrimEnd(Path.DirectorySeparatorChar)
                          + Path.DirectorySeparatorChar;
-            var items = Directory.EnumerateFiles(CacheRoot, "*.png", SearchOption.AllDirectories)
+            var items = Directory.EnumerateFiles(CacheRoot, "*.png", new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                    IgnoreInaccessible = true
+                })
                 .Select(path => new FileInfo(path))
                 .Where(f => f.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
                             && (f.Attributes & FileAttributes.ReparsePoint) == 0)
@@ -153,3 +160,4 @@ public sealed class ShellThumbnailCache
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DeleteObject(IntPtr bitmap);
 }
+

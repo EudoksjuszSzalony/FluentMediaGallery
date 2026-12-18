@@ -58,6 +58,13 @@ public sealed partial class MainWindow : Window
     private int _queryVersion;
     private bool _isReady;
     private bool _metadataWriteConfirmed;
+    private bool _favoriteBusy;
+    private bool _loadingPage;
+    private int _folderTreeVersion;
+    private GalleryViewContext? _appliedContext;
+
+    private GalleryViewContext CaptureContext() => new(_selectedSourceId, _selectedFolderPath,
+        FavoritesOnly.IsChecked == true, SearchBox.Text.Trim(), _sortKey);
 
     public MainWindow()
     {
@@ -81,8 +88,14 @@ public sealed partial class MainWindow : Window
         LayoutRoot.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(Viewer_KeyDown), true);
         Closed += (_, _) =>
         {
+            _isReady = false;
+            ++_queryVersion;
+            ++_riverGeneration;
+            ++_folderTreeVersion;
+            ++_timelineSeekVersion;
             _activeOperation?.Cancel();
             _dimensionProbeCancellation?.Cancel();
+            foreach (var row in _rows) row.ReleaseThumbnail();
         };
 
         // Startup uses only persisted SQLite. Never enumerate folders implicitly.
@@ -101,7 +114,7 @@ public sealed partial class MainWindow : Window
             OperationStatus.Text = "Gotowe. Dodaj folder i uruchom indeksowanie, gdy zechcesz.";
             // Resume only indexed metadata, never implicitly enumerate the NAS.
             // A user cancellation stops this run; the next launch can resume.
-            if (_activeOperation is null && (await _database.GetRatingProgressAsync()).Pending > 0)
+            if (_isReady && _activeOperation is null && (await _database.GetRatingProgressAsync()).Pending > 0)
                 await RunRatingImportAsync(null);
         }
         catch (Exception ex)
@@ -128,8 +141,9 @@ public sealed partial class MainWindow : Window
 
     private async Task ReloadFolderTreeAsync()
     {
+        var version = ++_folderTreeVersion;
         var rows = new List<FolderNodeRow>();
-        foreach (var root in _sources)
+        foreach (var root in _sources.ToArray())
             await AppendFolderAsync(rows, root.Source.Id, root.Source.Root, 0,
                 isRoot: true, root.Status);
 
@@ -137,6 +151,8 @@ public sealed partial class MainWindow : Window
         foreach (var shortcut in shortcuts)
             rows.Add(new FolderNodeRow(shortcut.SourceId, shortcut.FolderPath, 0,
                 false, true, false, "Skrót · ten sam indeks"));
+
+        if (version != _folderTreeVersion || !_isReady) return;
 
         // Keep existing containers in place. New or removed descendants receive
         // native AddDeleteThemeTransition/RepositionThemeTransition animations.
@@ -203,7 +219,9 @@ public sealed partial class MainWindow : Window
     private async Task LoadSavedViewAsync()
     {
         if (!_isReady) return;
-        var pref = await _database.GetViewPreferenceAsync(CurrentViewKey());
+        var key = CurrentViewKey();
+        var pref = await _database.GetViewPreferenceAsync(key);
+        if (!_isReady || key != CurrentViewKey()) return;
         _sortKey = pref.SortKey;
         _layoutKey = pref.LayoutKey;
         _applyingPreferences = true;
@@ -357,7 +375,11 @@ public sealed partial class MainWindow : Window
         if (!_isReady || _layoutKey != "river" ||
             Math.Abs(e.NewSize.Width - _lastRiverWidth) < 24) return;
         _lastRiverWidth = e.NewSize.Width;
-        await RebuildRiverAsync();
+        try { await RebuildRiverAsync(); }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd układu galerii: " + ex.Message;
+        }
     }
 
     private void RiverItems_ContainerContentChanging(ListViewBase sender,
@@ -377,38 +399,44 @@ public sealed partial class MainWindow : Window
     private async Task LoadPageAsync(int? requestedOffset = null)
     {
         if (!_isReady) return;
+        var context = requestedOffset.HasValue ? _appliedContext : CaptureContext();
+        if (context is null) return;
         var version = ++_queryVersion;
+        if (!requestedOffset.HasValue) ++_timelineSeekVersion;
+        ++_riverGeneration;
+        _loadingPage = true;
         _dimensionProbeCancellation?.Cancel();
         _pagingBoundaryArmed = false;
         if (requestedOffset.HasValue)
             GalleryLoadingOverlay.Visibility = Visibility.Visible;
         try
         {
-            var search = SearchBox.Text.Trim();
-            var favorites = FavoritesOnly.IsChecked == true;
+            var search = context.Search;
+            var favorites = context.FavoritesOnly;
             // An explicit seek uses the count and date bounds already fetched
             // for this same filter. Avoid re-running full-library COUNT/MIN/MAX
             // before retrieving a distant 100-row SQLite page.
             var count = requestedOffset.HasValue
                 ? _matchedCount
-                : await _database.CountFilteredAsync(_selectedSourceId, favorites, search,
-                    folderPath: _selectedFolderPath);
+                : await _database.CountFilteredAsync(context.SourceId, favorites, search,
+                    folderPath: context.FolderPath);
             var nextOffset = Math.Min(requestedOffset.GetValueOrDefault(), Math.Max(0, (int)count - 1));
             nextOffset = Math.Max(0, (nextOffset / PageSize) * PageSize);
             var items = await _database.GetPageAsync(nextOffset, PageSize,
-                favorites, search, sourceId: _selectedSourceId,
-                folderPath: _selectedFolderPath, sortKey: _sortKey);
+                favorites, search, sourceId: context.SourceId,
+                folderPath: context.FolderPath, sortKey: context.SortKey);
             if (version != _queryVersion) return;
 
-            _matchedCount = count;
             if (!requestedOffset.HasValue)
             {
-                var date = await _database.GetDateRangeAsync(_selectedSourceId, favorites,
-                    search, _selectedFolderPath, _sortKey.StartsWith("created", StringComparison.Ordinal));
+                var date = await _database.GetDateRangeAsync(context.SourceId, favorites,
+                    search, context.FolderPath, context.SortKey.StartsWith("created", StringComparison.Ordinal));
                 if (version != _queryVersion) return;
                 _timelineMinTicks = date.Minimum;
                 _timelineMaxTicks = date.Maximum;
             }
+            _matchedCount = count;
+            _appliedContext = context;
             _windowStartOffset = nextOffset;
             _currentPage = nextOffset / PageSize;
             _suppressScrollPaging = true;
@@ -428,9 +456,14 @@ public sealed partial class MainWindow : Window
             if (version == _queryVersion)
             {
                 _suppressScrollPaging = false;
+                _pagingBoundaryArmed = true;
                 GalleryLoadingOverlay.Visibility = Visibility.Collapsed;
                 OperationStatus.Text = "Błąd odczytu galerii: " + ex.Message;
             }
+        }
+        finally
+        {
+            if (version == _queryVersion) _loadingPage = false;
         }
     }
 
@@ -618,8 +651,10 @@ public sealed partial class MainWindow : Window
     private void ResetGalleryScroll()
     {
         // A new search, sort, folder or timeline seek has a new absolute origin.
+        var version = _queryVersion;
         _uiDispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
+            if (!_isReady || version != _queryVersion) return;
             CurrentGalleryScroll()?.ChangeView(null, 0, null, true);
             _suppressScrollPaging = false;
         });
@@ -631,15 +666,13 @@ public sealed partial class MainWindow : Window
         // Defer until the virtualized ItemsPanel has measured inserted/removed rows.
         _uiDispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
-            if (version == _queryVersion)
+            if (!_isReady || version != _queryVersion) return;
+            var scroll = CurrentGalleryScroll();
+            if (scroll is not null)
             {
-                var scroll = CurrentGalleryScroll();
-                if (scroll is not null)
-                {
-                    scroll.UpdateLayout();
-                    scroll.ChangeView(null,
-                        Math.Clamp(targetOffset, 0, scroll.ScrollableHeight), null, true);
-                }
+                scroll.UpdateLayout();
+                scroll.ChangeView(null,
+                    Math.Clamp(targetOffset, 0, scroll.ScrollableHeight), null, true);
             }
             _suppressScrollPaging = false;
         });
@@ -737,7 +770,7 @@ public sealed partial class MainWindow : Window
 
     private async Task AppendMoreAsync()
     {
-        if (_loadingMore || !_isReady) return;
+        if (_loadingMore || _loadingPage || !_isReady || _appliedContext is not { } context) return;
         var next = _windowStartOffset + _rows.Count;
         if (next >= _matchedCount) return;
 
@@ -749,9 +782,9 @@ public sealed partial class MainWindow : Window
             var oldOffset = scroll?.VerticalOffset ?? 0;
             var anchor = CaptureScrollAnchor(oldOffset);
             var items = await _database.GetPageAsync(next, PageSize,
-                FavoritesOnly.IsChecked == true, SearchBox.Text.Trim(),
-                sourceId: _selectedSourceId, folderPath: _selectedFolderPath,
-                sortKey: _sortKey);
+                context.FavoritesOnly, context.Search,
+                sourceId: context.SourceId, folderPath: context.FolderPath,
+                sortKey: context.SortKey);
             if (version != _queryVersion || items.Count == 0) return;
 
             var prune = Math.Min(_rows.Count,
@@ -776,14 +809,15 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            OperationStatus.Text = "Błąd wczytywania kolejnych mediów: " + ex.Message;
+            if (version == _queryVersion) OperationStatus.Text = "Błąd wczytywania kolejnych mediów: " + ex.Message;
         }
         finally { _loadingMore = false; }
     }
 
     private async Task PrependEarlierAsync()
     {
-        if (_loadingMore || !_isReady || _windowStartOffset <= 0) return;
+        if (_loadingMore || _loadingPage || !_isReady || _windowStartOffset <= 0 ||
+            _appliedContext is not { } context) return;
 
         var version = _queryVersion;
         var previous = GalleryWindowPolicy.PreviousBatchOffset(_windowStartOffset);
@@ -797,9 +831,9 @@ public sealed partial class MainWindow : Window
             var oldOffset = scroll?.VerticalOffset ?? 0;
             var anchor = CaptureScrollAnchor(oldOffset);
             var items = await _database.GetPageAsync(previous, count,
-                FavoritesOnly.IsChecked == true, SearchBox.Text.Trim(),
-                sourceId: _selectedSourceId, folderPath: _selectedFolderPath,
-                sortKey: _sortKey);
+                context.FavoritesOnly, context.Search,
+                sourceId: context.SourceId, folderPath: context.FolderPath,
+                sortKey: context.SortKey);
             if (version != _queryVersion || items.Count == 0) return;
 
             var prune = Math.Min(_rows.Count,
@@ -825,7 +859,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            OperationStatus.Text = "Błąd wczytywania poprzednich mediów: " + ex.Message;
+            if (version == _queryVersion) OperationStatus.Text = "Błąd wczytywania poprzednich mediów: " + ex.Message;
         }
         finally { _loadingMore = false; }
     }
@@ -888,8 +922,8 @@ public sealed partial class MainWindow : Window
 
     private async void GalleryScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
-        if (sender is not ScrollViewer scroll || _loadingMore ||
-            _suppressScrollPaging || _timelineDragging) return;
+        if (sender is not ScrollViewer scroll || !ReferenceEquals(scroll, CurrentGalleryScroll()) ||
+            _loadingPage || _loadingMore || _suppressScrollPaging || _timelineDragging) return;
 
         UpdateTimelinePosition();
 
@@ -937,8 +971,15 @@ public sealed partial class MainWindow : Window
         if (!_isReady) return;
         _sortKey = field + "-" + direction;
         UpdateSortCaption();
-        await _database.SetViewPreferenceAsync(CurrentViewKey(), _sortKey, _layoutKey);
-        await LoadPageAsync();
+        try
+        {
+            await _database.SetViewPreferenceAsync(CurrentViewKey(), _sortKey, _layoutKey);
+            await LoadPageAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd zapisu sortowania: " + ex.Message;
+        }
     }
 
     private async void SortField_Click(object sender, RoutedEventArgs e)
@@ -967,8 +1008,15 @@ public sealed partial class MainWindow : Window
             ViewModeBox.SelectedItem is not ComboBoxItem chosen) return;
         _layoutKey = chosen.Tag?.ToString() ?? "square";
         ApplyLayoutMode();
-        await _database.SetViewPreferenceAsync(CurrentViewKey(), _sortKey, _layoutKey);
-        await RebuildRiverAsync();
+        try
+        {
+            await _database.SetViewPreferenceAsync(CurrentViewKey(), _sortKey, _layoutKey);
+            await RebuildRiverAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd zapisu układu: " + ex.Message;
+        }
     }
 
     private double TimelineFractionFromPointer(PointerRoutedEventArgs e)
@@ -1025,7 +1073,9 @@ public sealed partial class MainWindow : Window
 
     private async Task SeekTimelineAsync(double fraction)
     {
-        if (!_isReady || _matchedCount <= 0) return;
+        if (!_isReady || _loadingPage || _matchedCount <= 0 ||
+            _appliedContext is not { } context) return;
+        var queryVersion = _queryVersion;
         var ticket = ++_timelineSeekVersion;
         _suppressScrollPaging = true;
         _pagingBoundaryArmed = false;
@@ -1037,20 +1087,21 @@ public sealed partial class MainWindow : Window
             {
                 var date = DateForFraction(fraction);
                 target = await _database.GetOffsetForDateAsync(date,
-                    ascending: _sortKey.EndsWith("-asc", StringComparison.Ordinal),
-                    creationDate: _sortKey.StartsWith("created", StringComparison.Ordinal),
-                    sourceId: _selectedSourceId,
-                    favoritesOnly: FavoritesOnly.IsChecked == true,
-                    search: SearchBox.Text.Trim(), folderPath: _selectedFolderPath);
+                    ascending: context.SortKey.EndsWith("-asc", StringComparison.Ordinal),
+                    creationDate: context.SortKey.StartsWith("created", StringComparison.Ordinal),
+                    sourceId: context.SourceId,
+                    favoritesOnly: context.FavoritesOnly,
+                    search: context.Search, folderPath: context.FolderPath);
             }
             else target = (long)Math.Round((_matchedCount - 1) * fraction);
 
-            if (ticket != _timelineSeekVersion) return;
+            if (ticket != _timelineSeekVersion || queryVersion != _queryVersion) return;
             await LoadPageAsync((int)Math.Min(int.MaxValue,
                 Math.Clamp(target, 0, _matchedCount - 1)));
         }
         catch (Exception ex)
         {
+            if (ticket != _timelineSeekVersion || queryVersion != _queryVersion) return;
             OperationStatus.Text = "Błąd przejścia do daty: " + ex.Message;
             GalleryLoadingOverlay.Visibility = Visibility.Collapsed;
             _suppressScrollPaging = false;
@@ -1127,11 +1178,28 @@ public sealed partial class MainWindow : Window
 
     private async void FolderToggle_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: FolderNodeRow folder } || folder.IsShortcut)
+        if (!_isReady || sender is not Button { Tag: FolderNodeRow folder } || folder.IsShortcut)
             return;
         if (!_expandedFolders.Add(folder.Path))
             _expandedFolders.Remove(folder.Path);
-        await ReloadFolderTreeAsync();
+        try { await ReloadFolderTreeAsync(); }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd drzewa folderów: " + ex.Message;
+        }
+    }
+
+    private async Task LoadSelectedViewSafelyAsync()
+    {
+        try
+        {
+            await LoadSavedViewAsync();
+            await LoadPageAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd wczytywania widoku: " + ex.Message;
+        }
     }
 
     private async void SidebarFavorites_Click(object sender, RoutedEventArgs e)
@@ -1146,12 +1214,12 @@ public sealed partial class MainWindow : Window
             FavoritesOnly.IsChecked = true; // existing handler loads the view
             return;
         }
-        await LoadSavedViewAsync();
-        await LoadPageAsync();
+        await LoadSelectedViewSafelyAsync();
     }
 
     private async void AllSources_Click(object sender, RoutedEventArgs e)
     {
+        if (!_isReady) return;
         _selectedSourceId = null;
         _selectedFolderPath = null;
         _currentPage = 0;
@@ -1161,27 +1229,32 @@ public sealed partial class MainWindow : Window
             FavoritesOnly.IsChecked = false; // existing handler reloads the gallery
             return;
         }
-        await LoadSavedViewAsync();
-        await LoadPageAsync();
+        await LoadSelectedViewSafelyAsync();
     }
 
     private async void SourceItems_ItemClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is not FolderNodeRow row) return;
+        if (!_isReady || e.ClickedItem is not FolderNodeRow row) return;
         _selectedSourceId = row.SourceId;
         _selectedFolderPath = row.IsRoot ? null : row.Path;
         _currentPage = 0;
         UpdateHeader();
-        await LoadSavedViewAsync();
-        await LoadPageAsync();
+        await LoadSelectedViewSafelyAsync();
     }
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
         if (!_isReady) return;
-        await ReloadSourcesAsync();
-        await LoadPageAsync();
-        OperationStatus.Text = "Widok odświeżony z indeksu SQLite; foldery nie były skanowane.";
+        try
+        {
+            await ReloadSourcesAsync();
+            await LoadPageAsync();
+            if (_isReady) OperationStatus.Text = "Widok odświeżony z indeksu SQLite; foldery nie były skanowane.";
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd odświeżania: " + ex.Message;
+        }
     }
 
     private async void SearchBox_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -1195,8 +1268,7 @@ public sealed partial class MainWindow : Window
     {
         if (!_isReady) return;
         _currentPage = 0;
-        await LoadSavedViewAsync();
-        await LoadPageAsync();
+        await LoadSelectedViewSafelyAsync();
     }
 
     private void MediaItems_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
@@ -1212,32 +1284,38 @@ public sealed partial class MainWindow : Window
 
     private async Task OpenMediaAsync(MediaRow row)
     {
-        _selectedMedia = row.Entry;
-        DetailsName.Text = row.Entry.Name;
-        DetailsPath.Text = row.Entry.FullPath;
-        DetailsRating.Text = row.Entry.FileRating is int rating
-            ? $"System.Rating: {rating} / 99"
-            : "System.Rating: nieodczytany / niedostępny";
-        FavoriteButton.Content = row.Entry.IsFavorite ? "Usuń z ulubionych" : "Dodaj do ulubionych";
-        FavoriteButton.IsEnabled = true;
-        var state = await _database.GetFavoriteWriteStateAsync(row.Entry.Id);
-        FavoriteStatus.Text = state.Pending
-            ? "Zapis do pliku oczekuje: " + (state.Error ?? "niezsynchronizowany")
-            : "";
-
-        // Viewer captures filter, folder and sort context at the moment of opening.
-        // It owns an independent Window and can navigate without mutating the gallery UI.
-        int index = _rows.ToList().FindIndex(r => r.Entry.Id == row.Entry.Id);
+        if (!_isReady || _loadingPage || _appliedContext is not { } context) return;
+        int index = _rows.IndexOf(row);
         if (index < 0) return;
-        var context = new GalleryViewContext(
-            _selectedSourceId, _selectedFolderPath,
-            FavoritesOnly.IsChecked == true, SearchBox.Text.Trim(), _sortKey);
-        var viewer = new ViewerWindow(_database, _favorites, _thumbnailCache,
-            context, () => _ = LoadPageAsync());
-        _openViewers.Add(viewer);
-        viewer.Closed += (_, _) => _openViewers.Remove(viewer);
-        viewer.Activate();
-        await viewer.OpenAtAsync(_windowStartOffset + (long)index);
+        // Capture the actual loaded filter and absolute offset before any await.
+        var offset = _windowStartOffset + (long)index;
+        var media = row.Entry;
+        _selectedMedia = media;
+        try
+        {
+            DetailsName.Text = media.Name;
+            DetailsPath.Text = media.FullPath;
+            DetailsRating.Text = media.FileRating is int rating
+                ? $"System.Rating: {rating} / 99"
+                : "System.Rating: nieodczytany / niedostępny";
+            FavoriteButton.Content = media.IsFavorite ? "Usuń z ulubionych" : "Dodaj do ulubionych";
+            FavoriteButton.IsEnabled = !_favoriteBusy;
+            var state = await _database.GetFavoriteWriteStateAsync(media.Id);
+            if (!_isReady || _selectedMedia?.Id != media.Id) return;
+            FavoriteStatus.Text = state.Pending
+                ? "Zapis do pliku oczekuje: " + (state.Error ?? "niezsynchronizowany") : "";
+
+            var viewer = new ViewerWindow(_database, _favorites, _thumbnailCache,
+                context, () => _ = LoadPageAsync());
+            _openViewers.Add(viewer);
+            viewer.Closed += (_, _) => _openViewers.Remove(viewer);
+            viewer.Activate();
+            await viewer.OpenAtAsync(offset, media.Id);
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd otwierania pliku: " + ex.Message;
+        }
     }
 
     private async void Favorite_Click(object sender, RoutedEventArgs e)
@@ -1245,48 +1323,62 @@ public sealed partial class MainWindow : Window
 
     private async Task ToggleFavoriteAsync()
     {
-        if (_selectedMedia is not MediaEntry media || _activeOperation is not null) return;
-        if (!_metadataWriteConfirmed)
-        {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = LayoutRoot.XamlRoot,
-                Title = "Zapis klasyfikacji w pliku",
-                Content = "Ta operacja zapisze System.Rating w oryginalnym pliku, jeżeli format na to pozwala. " +
-                          "Pierwsze testy wykonuj wyłącznie na KOPIACH mediów. Kontynuować?",
-                PrimaryButtonText = "Zapisz klasyfikację",
-                CloseButtonText = "Anuluj",
-                DefaultButton = ContentDialogButton.Close
-            };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-            _metadataWriteConfirmed = true;
-        }
-
+        if (!_isReady || _favoriteBusy || _selectedMedia is not MediaEntry media ||
+            _activeOperation is not null) return;
+        _favoriteBusy = true;
         FavoriteButton.IsEnabled = false;
         ViewerFavoriteButton.IsEnabled = false;
         try
         {
-            var desired = !media.IsFavorite;
-            var result = await Task.Run(() => _favorites.SetFavoriteAsync(media.Id, desired));
-            _selectedMedia = await _database.GetByIdAsync(media.Id);
-            FavoriteButton.Content = desired ? "Usuń z ulubionych" : "Dodaj do ulubionych";
-            FavoriteStatus.Text = result.StoredInFile
-                ? "Zapisano i zweryfikowano ocenę w pliku."
-                : "Ulubione zapisano tylko w SQLite. Plik: " + result.Error;
-            await LoadPageAsync();
+            if (!_metadataWriteConfirmed)
+            {
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = LayoutRoot.XamlRoot,
+                    Title = "Zapis klasyfikacji w pliku",
+                    Content = "Ta operacja zapisze System.Rating w oryginalnym pliku, jeżeli format na to pozwala. " +
+                              "Pierwsze testy wykonuj wyłącznie na KOPIACH mediów. Kontynuować?",
+                    PrimaryButtonText = "Zapisz klasyfikację",
+                    CloseButtonText = "Anuluj",
+                    DefaultButton = ContentDialogButton.Close
+                };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary || !_isReady ||
+                    _selectedMedia?.Id != media.Id) return;
+                _metadataWriteConfirmed = true;
+            }
 
-            if (_selectedMedia is not null)
-                UpdateViewerAfterFavorite(_selectedMedia, FavoriteStatus.Text);
+            var latest = await _database.GetByIdAsync(media.Id);
+            if (latest is null || !_isReady || _selectedMedia?.Id != media.Id) return;
+            var result = await Task.Run(() => _favorites.SetFavoriteAsync(media.Id, !latest.IsFavorite));
+            if (!_isReady) return;
+            var updated = await _database.GetByIdAsync(media.Id);
+            if (!_isReady) return;
+            if (_selectedMedia?.Id == media.Id && updated is not null)
+            {
+                _selectedMedia = updated;
+                FavoriteButton.Content = updated.IsFavorite ? "Usuń z ulubionych" : "Dodaj do ulubionych";
+                FavoriteStatus.Text = result.StoredInFile
+                    ? "Zapisano i zweryfikowano ocenę w pliku."
+                    : "Ulubione zapisano tylko w SQLite. Plik: " + result.Error;
+            }
+            await LoadPageAsync();
+            if (_isReady && _selectedMedia?.Id == media.Id && updated is not null)
+                UpdateViewerAfterFavorite(updated, FavoriteStatus.Text);
         }
         catch (Exception ex)
         {
+            if (!_isReady) return;
             FavoriteStatus.Text = "Błąd zmiany ulubionych: " + ex.Message;
             if (_viewerVisible) ViewerStatus.Text = FavoriteStatus.Text;
         }
         finally
         {
-            FavoriteButton.IsEnabled = _selectedMedia is not null;
-            ViewerFavoriteButton.IsEnabled = _selectedMedia is not null;
+            _favoriteBusy = false;
+            if (_isReady)
+            {
+                FavoriteButton.IsEnabled = _selectedMedia is not null;
+                ViewerFavoriteButton.IsEnabled = _selectedMedia is not null;
+            }
         }
     }
 
@@ -1305,9 +1397,16 @@ public sealed partial class MainWindow : Window
         OperationStatus.Text = "Trwa indeksowanie: " + source.Root;
         try
         {
+            bool scanning = true;
             var progress = new Progress<int>(n =>
-                _uiDispatcher.TryEnqueue(() => OperationStatus.Text = $"Indeksowanie: {n:N0} plików · {source.Root}"));
-            var result = await Task.Run(() => _indexer.ScanAsync(source, progress, cts.Token), cts.Token);
+            {
+                if (_isReady && scanning && ReferenceEquals(_activeOperation, cts) && !cts.IsCancellationRequested)
+                    OperationStatus.Text = $"Indeksowanie: {n:N0} plików · {source.Root}";
+            });
+            ScanResult result;
+            try { result = await Task.Run(() => _indexer.ScanAsync(source, progress, cts.Token), cts.Token); }
+            finally { scanning = false; }
+            if (!_isReady) return;
             OperationStatus.Text = result.Completed
                 ? $"Zindeksowano {result.Discovered:N0} plików. Trwa odczyt klasyfikacji..."
                 : $"Niepełny skan / niedostępne źródło. Zachowano indeks. Błędy: {result.Errors}.";
@@ -1350,7 +1449,7 @@ public sealed partial class MainWindow : Window
         bool reporting = true;
         var progress = new Progress<RatingImportProgress>(p => _uiDispatcher.TryEnqueue(() =>
         {
-            if (!reporting || !ReferenceEquals(_activeOperation, cts) || cts.IsCancellationRequested)
+            if (!_isReady || !reporting || !ReferenceEquals(_activeOperation, cts) || cts.IsCancellationRequested)
                 return;
             var percent = p.Total > 0 ? 100.0 * p.Checked / p.Total : 100;
             var eta = p.FilesPerSecond > 0 && p.Remaining / p.FilesPerSecond < 8640000
@@ -1402,6 +1501,7 @@ public sealed partial class MainWindow : Window
     private void SetOperation(CancellationTokenSource source, bool active)
     {
         _activeOperation = active ? source : null;
+        if (!_isReady) return;
         ScanButton.IsEnabled = !active;
         RatingButton.IsEnabled = !active;
         AddSourceButton.IsEnabled = !active;
@@ -1416,3 +1516,4 @@ public sealed partial class MainWindow : Window
         OperationStatus.Text = "Trwa anulowanie bieżącej operacji...";
     }
 }
+

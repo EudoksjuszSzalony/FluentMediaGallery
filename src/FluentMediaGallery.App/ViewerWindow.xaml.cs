@@ -117,29 +117,82 @@ public sealed partial class ViewerWindow : Window
         {
             ++_loadVersion;
             _ready = false;
-            try { EndPhotoPan(); }
+            try
+            {
+                EndPhotoPan();
+                foreach (var row in _currentPage) row.ReleaseThumbnail();
+            }
             finally { CloseVideo(); }
         };
     }
 
-    public async Task OpenAtAsync(long offset)
+    public async Task OpenAtAsync(long offset, long? expectedMediaId = null)
     {
         _ready = true;
-        _total = await _database.CountFilteredAsync(_context.SourceId, _context.FavoritesOnly,
-            _context.Search, folderPath: _context.FolderPath);
-        _offset = Math.Clamp(offset, 0, Math.Max(0, _total - 1));
-        ZoomLabel.Text = "—%";
-        if (_total > 0) await ShowCurrentAsync();
-        else ImageMessage.Text = "Brak plików w wybranym widoku.";
-        if (!_ready) return;
-        if (_isVideo) _videoElement?.Focus(FocusState.Programmatic);
-        else PreviousButton.Focus(FocusState.Programmatic);
+        _navigating = true;
+        try
+        {
+            _total = await _database.CountFilteredAsync(_context.SourceId, _context.FavoritesOnly,
+                _context.Search, folderPath: _context.FolderPath);
+            if (!_ready) return;
+            _offset = Math.Clamp(offset, 0, Math.Max(0, _total - 1));
+            ZoomLabel.Text = "—%";
+            if (_total > 0 && expectedMediaId.HasValue)
+            {
+                var preview = await _database.GetPageAsync((int)_offset, 1, _context.FavoritesOnly,
+                    _context.Search, sourceId: _context.SourceId, folderPath: _context.FolderPath,
+                    sortKey: _context.SortKey);
+                if (!_ready) return;
+                if (preview.Count == 0 || preview[0].Id != expectedMediaId.Value)
+                {
+                    var found = await Task.Run(() => _database.GetOffsetForMediaIdAsync(
+                        expectedMediaId.Value, _context.FavoritesOnly, _context.Search,
+                        _context.SourceId, _context.FolderPath, _context.SortKey));
+                    if (!_ready) return;
+                    if (!found.HasValue)
+                    {
+                        ImageMessage.Text = "Wybrany plik nie należy już do tego widoku. Odśwież galerię.";
+                        return;
+                    }
+                    _offset = found.Value;
+                    _total = await _database.CountFilteredAsync(_context.SourceId, _context.FavoritesOnly,
+                        _context.Search, folderPath: _context.FolderPath);
+                    if (!_ready) return;
+                }
+            }
+            if (_total > 0) await ShowCurrentAsync(expectedMediaId);
+            else ImageMessage.Text = "Brak plików w wybranym widoku.";
+            if (!_ready) return;
+            if (_isVideo) _videoElement?.Focus(FocusState.Programmatic);
+            else PreviousButton.Focus(FocusState.Programmatic);
+        }
+        catch (Exception ex)
+        {
+            if (_ready) ImageMessage.Text = "Błąd otwierania podglądu: " + ex.Message;
+        }
+        finally { _navigating = false; }
     }
 
-    private async Task ShowCurrentAsync()
+    private async Task ShowCurrentAsync(long? expectedMediaId = null)
     {
         var ticket = ++_loadVersion;
-        if (_total <= 0) return;
+        try { await ShowCurrentCoreAsync(ticket, expectedMediaId); }
+        catch (Exception ex)
+        {
+            // Page queries and filmstrip updates happen before image/video load.
+            // Never let an exception escape an async-void input handler.
+            if (!_ready || ticket != _loadVersion) return;
+            StopVideo();
+            _selectedMediaId = 0;
+            FavoriteButton.IsEnabled = false;
+            LoadingIndicator.IsActive = false;
+            ImageMessage.Text = "Błąd wczytywania podglądu: " + ex.Message;
+        }
+    }
+
+    private async Task ShowCurrentCoreAsync(int ticket, long? expectedMediaId)
+    {
+        if (!_ready || _total <= 0) return;
 
         var pageStart = (int)((_offset / PageSize) * PageSize);
         // Keep the same MediaRow/BitmapImage objects while moving inside one page.
@@ -150,13 +203,23 @@ public sealed partial class ViewerWindow : Window
                 _context.Search, sourceId: _context.SourceId, folderPath: _context.FolderPath,
                 sortKey: _context.SortKey);
             if (ticket != _loadVersion || !_ready) return;
+            foreach (var stale in _currentPage) stale.ReleaseThumbnail();
             _currentPage.Clear();
             foreach (var item in pageItems) _currentPage.Add(new MediaRow(item));
             _loadedPageStart = pageStart;
             _selectedLocalIndex = -1;
         }
         int localIndex = (int)(_offset - pageStart);
-        if (localIndex < 0 || localIndex >= _currentPage.Count) return;
+        if (localIndex < 0 || localIndex >= _currentPage.Count ||
+            (expectedMediaId.HasValue && _currentPage[localIndex].Entry.Id != expectedMediaId.Value))
+        {
+            _selectedMediaId = 0;
+            FavoriteButton.IsEnabled = false;
+            FullImage.Source = null;
+            LoadingIndicator.IsActive = false;
+            ImageMessage.Text = "Widok zmienił się w trakcie nawigacji. Otwórz podgląd ponownie.";
+            return;
+        }
 
         _suppressFilmstrip = true;
         try
@@ -827,62 +890,81 @@ public sealed partial class ViewerWindow : Window
 
     private async Task ToggleFavoriteAsync()
     {
-        if (!_ready || _selectedMediaId <= 0) return;
-
-        if (!_writeConfirmed)
-        {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = ViewerRoot.XamlRoot,
-                Title = "Zmiana metadanych pliku",
-                Content = "Zmiana ulubionych spróbuje zapisać System.Rating w samym pliku. " +
-                          "Testuj najpierw na kopiach zdjęć i filmów. Kontynuować?",
-                PrimaryButtonText = "Zmień ulubione",
-                CloseButtonText = "Anuluj",
-                DefaultButton = ContentDialogButton.Close
-            };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-            _writeConfirmed = true;
-        }
-
-        var entry = await _database.GetByIdAsync(_selectedMediaId);
-        if (entry is null) return;
+        if (!_ready || _navigating || _selectedMediaId <= 0) return;
+        var mediaId = _selectedMediaId;
+        _navigating = true;
         FavoriteButton.IsEnabled = false;
         try
         {
-            var result = await Task.Run(() => _favorites.SetFavoriteAsync(entry.Id, !entry.IsFavorite));
-            ImageMessage.Text = result.StoredInFile ? "System.Rating zapisany i zweryfikowany."
-                : "Ulubione zapisano w SQLite, zapis do pliku nie powiódł się: " + result.Error;
-            _onFavoriteChanged();
-            var changed = await _database.GetByIdAsync(entry.Id);
+            if (!_writeConfirmed)
+            {
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = ViewerRoot.XamlRoot,
+                    Title = "Zmiana metadanych pliku",
+                    Content = "Zmiana ulubionych spróbuje zapisać System.Rating w bieżącym pliku. " +
+                              "Testuj najpierw na kopiach zdjęć i filmów. Kontynuować?",
+                    PrimaryButtonText = "Zmień ulubione",
+                    CloseButtonText = "Anuluj",
+                    DefaultButton = ContentDialogButton.Close
+                };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary || !_ready) return;
+                _writeConfirmed = true;
+            }
+
+            var entry = await _database.GetByIdAsync(mediaId);
+            if (entry is null || !_ready || _selectedMediaId != mediaId) return;
+            var result = await Task.Run(() => _favorites.SetFavoriteAsync(mediaId, !entry.IsFavorite));
+            _onFavoriteChanged(); // a committed write remains valid if the viewer closed
+            if (!_ready) return;
+            var changed = await _database.GetByIdAsync(mediaId);
+            if (!_ready) return;
             if (changed is not null)
             {
                 var row = _currentPage.FirstOrDefault(x => x.Entry.Id == changed.Id);
                 row?.UpdateEntry(changed);
             }
 
-            // Removing a favorite from favorites-only or favorite ordering changes
-            // the sequence; only then do we refresh the current filmstrip page.
-            if (_context.FavoritesOnly || _context.SortKey.StartsWith("favorites", StringComparison.Ordinal))
-                _loadedPageStart = -1;
-
-            _total = await _database.CountFilteredAsync(_context.SourceId, _context.FavoritesOnly,
-                _context.Search, folderPath: _context.FolderPath);
-            if (_total == 0)
+            // A rating change can also reorder a rating-sorted view.
+            if (_context.FavoritesOnly ||
+                _context.SortKey.StartsWith("favorites", StringComparison.Ordinal) ||
+                _context.SortKey.StartsWith("rating", StringComparison.Ordinal))
             {
-                _selectedMediaId = 0;
-                Close();
-                return;
+                _loadedPageStart = -1;
+                _total = await _database.CountFilteredAsync(_context.SourceId, _context.FavoritesOnly,
+                    _context.Search, folderPath: _context.FolderPath);
+                if (!_ready) return;
+                if (_total == 0)
+                {
+                    _selectedMediaId = 0;
+                    Close();
+                    return;
+                }
+                _offset = Math.Min(_offset, _total - 1);
+                await ShowCurrentAsync();
+            }
+            else if (changed is not null)
+            {
+                // Metadata-only refresh must not reset photo zoom or restart a film.
+                FavoriteButton.Content = changed.IsFavorite ? "♥ W ulubionych (L)" : "♡ Dodaj do ulubionych (L)";
+                DetailsRatingText.Text = changed.FileRating.HasValue
+                    ? $"Klasyfikacja: {FavoriteRatingPolicy.ToStars(changed.FileRating.Value)} ★ ({changed.FileRating}/99)"
+                    : "Klasyfikacja: brak / nieodczytana";
             }
 
-            _offset = Math.Min(_offset, _total - 1);
-            await ShowCurrentAsync();
+            if (_ready)
+                ImageMessage.Text = result.StoredInFile ? "System.Rating zapisany i zweryfikowany."
+                    : "Ulubione zapisano w SQLite, zapis do pliku nie powiódł się: " + result.Error;
         }
         catch (Exception ex)
         {
-            ImageMessage.Text = "Błąd ulubionych: " + ex.Message;
+            if (_ready) ImageMessage.Text = "Błąd ulubionych: " + ex.Message;
         }
-        finally { FavoriteButton.IsEnabled = _ready; }
+        finally
+        {
+            _navigating = false;
+            if (_ready) FavoriteButton.IsEnabled = _selectedMediaId > 0;
+        }
     }
 
     private void Viewer_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -1001,12 +1083,20 @@ public sealed partial class ViewerWindow : Window
 
     private async Task CopyPathAsync()
     {
-        var entry = await _database.GetByIdAsync(_selectedMediaId);
-        if (entry is null) return;
-        var package = new DataPackage();
-        package.SetText(entry.FullPath);
-        Clipboard.SetContent(package);
-        ImageMessage.Text = "Skopiowano ścieżkę pliku.";
+        var mediaId = _selectedMediaId;
+        try
+        {
+            var entry = await _database.GetByIdAsync(mediaId);
+            if (entry is null || !_ready) return;
+            var package = new DataPackage();
+            package.SetText(entry.FullPath);
+            Clipboard.SetContent(package);
+            if (_selectedMediaId == mediaId) ImageMessage.Text = "Skopiowano ścieżkę pliku.";
+        }
+        catch (Exception ex)
+        {
+            if (_ready) ImageMessage.Text = "Błąd kopiowania ścieżki: " + ex.Message;
+        }
     }
 
     private async void Explorer_Click(object sender, RoutedEventArgs e)
@@ -1015,7 +1105,7 @@ public sealed partial class ViewerWindow : Window
         try
         {
             var entry = await _database.GetByIdAsync(_selectedMediaId);
-            if (entry is null) return;
+            if (entry is null || !_ready) return;
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
@@ -1025,7 +1115,8 @@ public sealed partial class ViewerWindow : Window
         }
         catch (Exception ex)
         {
-            ImageMessage.Text = "Nie można otworzyć Eksploratora: " + ex.Message;
+            if (_ready) ImageMessage.Text = "Nie można otworzyć Eksploratora: " + ex.Message;
         }
     }
 }
+

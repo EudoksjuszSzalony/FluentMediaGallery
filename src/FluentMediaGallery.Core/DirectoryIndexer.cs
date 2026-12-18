@@ -64,11 +64,16 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
         if (batch.Count > 0) await database.UpsertBatchAsync(source.Id, generation, batch, ct);
         ct.ThrowIfCancellationRequested();
 
-        // A partial traversal is NOT evidence of file deletion.
-        if (errors == 0) await database.MarkUnseenAsMissingAsync(source.Id, generation, ct);
-        var errorText = errors == 0 ? null : "Encountered " + errors + " filesystem errors; no deletions reconciled.";
-        await database.SetSourceStateAsync(source.Id, true, errorText, errors == 0, ct);
+        // A share can disappear after enumeration yielded its final entry.
+        // Recheck the root before treating unseen files as deleted.
+        var online = Directory.Exists(source.Root);
+        var completed = errors == 0 && online;
+        if (completed) await database.MarkUnseenAsMissingAsync(source.Id, generation, ct);
+        var errorText = !online ? "Source became unavailable; index preserved."
+            : errors == 0 ? null : "Encountered " + errors + " filesystem errors; no deletions reconciled.";
+        await database.SetSourceStateAsync(source.Id, online, errorText, completed, ct);
         progress?.Report(scanned);
-        return new ScanResult(source.Id, scanned, errors, errors == 0, true);
+        return new ScanResult(source.Id, scanned, errors, completed, online);
     }
 }
+

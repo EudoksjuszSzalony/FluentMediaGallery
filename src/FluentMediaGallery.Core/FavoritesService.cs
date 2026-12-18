@@ -6,9 +6,12 @@ namespace FluentMediaGallery.Core;
 /// </summary>
 public sealed class FavoritesService(
     LibraryDatabase database,
-    ShellRatingReader reader,
-    ShellRatingWriter writer)
+    Func<string, (bool Success, int? Rating)> read,
+    Func<string, int, RatingWriteResult> writeRating)
 {
+    public FavoritesService(LibraryDatabase database, ShellRatingReader reader, ShellRatingWriter writer)
+        : this(database, reader.ReadForImport, writer.TryWrite) { }
+
     private readonly SemaphoreSlim _writeGate = new(1, 1);
 
     public async Task<FavoriteUpdateResult> SetFavoriteAsync(long mediaId, bool favorite,
@@ -52,9 +55,22 @@ public sealed class FavoritesService(
             return new(mediaId, media.IsFavorite, false, "No local favorite override.");
 
         // Keep an existing 5-star file at 5 stars when user marks it as favorite.
-        var currentFileRating = favorite ? reader.TryRead(media.FullPath) : null;
+        int? currentFileRating = null;
+        if (favorite)
+        {
+            var current = read(media.FullPath);
+            if (!current.Success)
+            {
+                // A failed read is not an unrated file: writing 75 blindly
+                // could downgrade an existing five-star classification.
+                const string reason = "Cannot read existing System.Rating; file not modified.";
+                await database.RecordFavoriteFileWriteErrorAsync(mediaId, favorite, reason, ct);
+                return new(mediaId, favorite, false, reason);
+            }
+            currentFileRating = current.Rating;
+        }
         int desired = !favorite ? 1 : currentFileRating is >= 88 and <= 99 ? 99 : 75;
-        var write = writer.TryWrite(media.FullPath, desired);
+        var write = writeRating(media.FullPath, desired);
         if (write.Success)
         {
             await database.CompleteFavoriteFileWriteAsync(mediaId, favorite, desired, ct);
@@ -66,3 +82,4 @@ public sealed class FavoritesService(
         return new(mediaId, favorite, false, error);
     }
 }
+

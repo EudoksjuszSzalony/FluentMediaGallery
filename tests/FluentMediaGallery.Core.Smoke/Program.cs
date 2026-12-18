@@ -90,6 +90,25 @@ try
     }) == 0 && (await resumedDb.GetByIdAsync(newCandidate.Id))?.FileRating == 99,
         "background rating import cannot overwrite a completed favorite write");
 
+    // A failed read cannot prove that a file has no five-star rating.
+    int writeCalls = 0;
+    var protectedFavorite = new FavoritesService(resumedDb, _ => (false, (int?)null),
+        (_, rating) => { writeCalls++; return new RatingWriteResult(true, rating, null); });
+    var protectedResult = await protectedFavorite.SetFavoriteAsync(newCandidate.Id, true);
+    Check(!protectedResult.StoredInFile && writeCalls == 0 &&
+          (await resumedDb.GetFavoriteWriteStateAsync(newCandidate.Id)).Pending &&
+          (await resumedDb.GetByIdAsync(newCandidate.Id))?.FileRating == 99,
+        "failed pre-read preserves five-star file and leaves local favorite pending");
+    var verifiedFavorite = new FavoritesService(resumedDb, _ => (true, (int?)99),
+        (_, rating) => { writeCalls++; return new RatingWriteResult(rating == 99, rating, null); });
+    Check((await verifiedFavorite.SetFavoriteAsync(newCandidate.Id, true)).StoredInFile &&
+          writeCalls == 1, "verified five-star rating stays five stars");
+
+    bool rejectedRelative = false;
+    try { await database.RegisterLocationAsync("relative-folder"); }
+    catch (ArgumentException) { rejectedRelative = true; }
+    Check(rejectedRelative, "registration rejects a relative path instead of indexing the working directory");
+
     var scanner = new DirectoryIndexer(database);
     var scan = await scanner.ScanAsync(source);
     Check(scan.Completed && scan.Discovered == 2, "initial scan stores photo and video");
@@ -169,6 +188,17 @@ try
     Check((await dbReopened.GetByIdAsync(photo.Id))?.IsFavorite == false, "clear override inherits one-star rating");
     await dbReopened.SetFavoriteOverrideAsync(photo.Id, true);
     await dbReopened.CompleteFavoriteFileWriteAsync(photo.Id, true, 75);
+
+    foreach (var sort in new[] { "modified-desc", "created-asc", "name-asc",
+        "rating-desc", "favorites-desc" })
+    {
+        var ordered = await database.GetPageAsync(0, 100, sourceId: source.Id, sortKey: sort);
+        for (int i = 0; i < ordered.Count; i++)
+            Check(await database.GetOffsetForMediaIdAsync(ordered[i].Id, sourceId: source.Id,
+                sortKey: sort) == i, "media ID offset agrees with pagination: " + sort);
+    }
+    Check(await database.GetOffsetForMediaIdAsync(photo.Id, search: "nonexistent") is null,
+        "media ID offset rejects a file outside the active search");
 
     // Nested folders are virtual shortcuts: one source, one physical index.
     var nested = Path.Combine(root, "nested");
@@ -318,3 +348,4 @@ finally
     try { Directory.Delete(temp, true); } catch (IOException) { }
 }
 Console.WriteLine("ALL CORE SMOKE TESTS PASSED");
+
