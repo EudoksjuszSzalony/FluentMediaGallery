@@ -70,6 +70,9 @@ public sealed partial class ViewerWindow : Window
     private MediaPlayerElement? _videoElement;
     private MediaPlayer? _videoPlayer;
     private MediaSource? _videoSource;
+    private int _videoVersion;
+    private TypedEventHandler<MediaPlayer, object>? _videoOpenedHandler;
+    private TypedEventHandler<MediaPlayer, MediaPlayerFailedEventArgs>? _videoFailedHandler;
     private string _videoFormat = "";
     private Pointer? _panPointer;
     private Point _panLastPoint;
@@ -115,7 +118,7 @@ public sealed partial class ViewerWindow : Window
             ++_loadVersion;
             _ready = false;
             try { EndPhotoPan(); }
-            finally { StopVideo(); }
+            finally { CloseVideo(); }
         };
     }
 
@@ -170,7 +173,7 @@ public sealed partial class ViewerWindow : Window
         // A metadata-only refresh (e.g. toggling the heart) must not restart
         // the currently playing video or lose its playback position.
         bool keepVideo = media.Kind == MediaKind.Video && _selectedMediaId == media.Id &&
-            _videoPlayer is not null;
+            _videoSource is not null;
         _selectedMediaId = media.Id;
         FileTitle.Text = media.Name;
         ContextTitle.Text = $"{_offset + 1:N0} / {_total:N0} · {GetContextLabel()} · {_context.SortKey}";
@@ -265,45 +268,63 @@ public sealed partial class ViewerWindow : Window
         {
             // Video loading completes via MediaOpened/MediaFailed, not merely
             // when the source has been assigned to the asynchronous decoder.
-            if (ticket == _loadVersion && _ready && _videoPlayer is null)
+            if (ticket == _loadVersion && _ready && _videoSource is null)
                 LoadingIndicator.IsActive = false;
         }
     }
 
     private void StartVideo(StorageFile file, string format)
     {
-        _videoFormat = format;
-        _videoSource = MediaSource.CreateFromStorageFile(file);
-        var player = new MediaPlayer();
-        _videoPlayer = player;
-        player.MediaOpened += Video_MediaOpened;
-        player.MediaFailed += Video_MediaFailed;
+        // Keep one rendering surface and player for the window's lifetime.
+        // Releasing a player still attached to a WinUI MediaPlayerElement
+        // can cause fatal native playback errors during navigation.
+        if (_videoElement is null)
+        {
+            var element = new MediaPlayerElement
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Stretch = Stretch.Uniform
+            };
+            var player = new MediaPlayer();
+            element.SetMediaPlayer(player);
+            _videoPlayer = player;
+            _videoElement = element;
+            element.TransportControls = new MediaTransportControls
+            {
+                IsSeekBarVisible = true
+            };
+            element.AreTransportControlsEnabled = true;
+            VideoHost.Children.Add(element);
+        }
 
-        var element = new MediaPlayerElement
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            Stretch = Stretch.Uniform
-        };
-        _videoElement = element;
-        element.SetMediaPlayer(player);
-        element.TransportControls = new MediaTransportControls
-        {
-            IsSeekBarVisible = true
-        };
-        element.AreTransportControlsEnabled = true;
-        VideoHost.Children.Add(element);
-        element.AutoPlay = true;
-        element.Source = _videoSource;
+        var activePlayer = _videoPlayer!;
+        var activeElement = _videoElement!;
+        var source = MediaSource.CreateFromStorageFile(file);
+        var version = ++_videoVersion;
+        _videoFormat = format;
+        _videoSource = source;
+        // A persistent player can outlive many sources, so its identity alone
+        // cannot validate a callback that was queued for an earlier film.
+        _videoOpenedHandler = (sender, _) => Video_MediaOpened(sender, version);
+        _videoFailedHandler = (sender, args) => Video_MediaFailed(sender, args, version);
+        activePlayer.MediaOpened += _videoOpenedHandler;
+        activePlayer.MediaFailed += _videoFailedHandler;
+        activeElement.AutoPlay = true;
+        activeElement.Source = source;
         Status.Text = format + " · film";
-        element.Focus(FocusState.Programmatic);
+        activeElement.Focus(FocusState.Programmatic);
     }
 
-    private void Video_MediaOpened(MediaPlayer sender, object args)
+    private bool IsCurrentVideo(MediaPlayer sender, int version) =>
+        _ready && _isVideo && _videoSource is not null &&
+        version == _videoVersion && ReferenceEquals(sender, _videoPlayer);
+
+    private void Video_MediaOpened(MediaPlayer sender, int version)
     {
         _dispatcher.TryEnqueue(() =>
         {
-            if (!_ready || !ReferenceEquals(sender, _videoPlayer)) return;
+            if (!IsCurrentVideo(sender, version)) return;
             LoadingIndicator.IsActive = false;
             var session = sender.PlaybackSession;
             var width = session.NaturalVideoWidth;
@@ -320,13 +341,14 @@ public sealed partial class ViewerWindow : Window
         });
     }
 
-    private void Video_MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
+    private void Video_MediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args, int version)
     {
         var message = args.ErrorMessage;
         _dispatcher.TryEnqueue(() =>
         {
-            if (!_ready || !ReferenceEquals(sender, _videoPlayer)) return;
-            StopVideo();
+            if (!IsCurrentVideo(sender, version)) return;
+            // Do not tear down the media pipeline from its failure callback.
+            // Navigation/close will clear the source on the UI thread.
             LoadingIndicator.IsActive = false;
             Status.Text = _videoFormat + " · błąd odtwarzania";
             DetailsDimensionsText.Text = "Wymiary: niedostępne";
@@ -336,32 +358,63 @@ public sealed partial class ViewerWindow : Window
 
     private void StopVideo()
     {
+        // Idempotent: navigation and ShowCurrentAsync can both call this.
+        if (_videoSource is null) return;
+        ++_videoVersion;
+        _videoSource = null;
         var player = _videoPlayer;
         var element = _videoElement;
-        var source = _videoSource;
-        // Invalidate queued callbacks before stopping/releasing the decoder.
-        _videoPlayer = null;
-        _videoElement = null;
-        _videoSource = null;
         if (player is not null)
         {
-            player.MediaOpened -= Video_MediaOpened;
-            player.MediaFailed -= Video_MediaFailed;
-            TryReleaseVideo(() => player.Pause());
+            if (_videoOpenedHandler is not null)
+                player.MediaOpened -= _videoOpenedHandler;
+            if (_videoFailedHandler is not null)
+                player.MediaFailed -= _videoFailedHandler;
+            TryReleaseVideo(() =>
+            {
+                if (player.PlaybackSession.CanPause) player.Pause();
+            });
         }
+        _videoOpenedHandler = null;
+        _videoFailedHandler = null;
         if (element is not null)
         {
-            TryReleaseVideo(() => element.Source = null);
-            TryReleaseVideo(() => VideoHost.Children.Remove(element));
+            TryReleaseVideo(() => element.AutoPlay = false);
+            if (!TryReleaseVideo(() => element.Source = null) && player is not null)
+                TryReleaseVideo(() => player.Source = null);
         }
-        if (player is not null) TryReleaseVideo(player.Dispose);
-        if (source is not null) TryReleaseVideo(source.Dispose);
+
+        // Do not remove the rendering surface or explicitly dispose a source
+        // during a transition. The playback engine may still be unwinding.
+        // It releases its reference to the old source after it is disconnected.
     }
 
-    private static void TryReleaseVideo(Action release)
+    private void CloseVideo()
     {
-        try { release(); }
-        catch (Exception ex) { Debug.WriteLine("Video cleanup: " + ex.Message); }
+        var source = _videoSource;
+        StopVideo();
+        var player = _videoPlayer;
+        var element = _videoElement;
+        _videoPlayer = null;
+        _videoElement = null;
+        if (player is null || element is null) return;
+
+        // Microsoft documents this shutdown order: clear Source, disconnect
+        // the player from the element, and only then dispose native objects.
+        // If detachment fails, do not close a still-attached native player.
+        if (!TryReleaseVideo(() => element.SetMediaPlayer(null))) return;
+        if (source is not null) TryReleaseVideo(source.Dispose);
+        TryReleaseVideo(player.Dispose);
+    }
+
+    private static bool TryReleaseVideo(Action release)
+    {
+        try { release(); return true; }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("Video cleanup: " + ex.Message);
+            return false;
+        }
     }
 
     private void PhotoPan_Pressed(object sender, PointerRoutedEventArgs e)
@@ -751,11 +804,16 @@ public sealed partial class ViewerWindow : Window
         if (index < 0) return;
         var requested = (_offset / PageSize) * PageSize + index;
         if (requested == _offset || requested >= _total) return;
-        EndPhotoPan();
-        StopVideo();
-        _slideDirection = requested > _offset ? 1 : -1;
-        _offset = requested;
-        await ShowCurrentAsync();
+        _navigating = true;
+        try
+        {
+            EndPhotoPan();
+            StopVideo();
+            _slideDirection = requested > _offset ? 1 : -1;
+            _offset = requested;
+            await ShowCurrentAsync();
+        }
+        finally { _navigating = false; }
     }
 
     private void Filmstrip_ContainerContentChanging(
