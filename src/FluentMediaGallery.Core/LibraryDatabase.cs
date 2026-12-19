@@ -427,7 +427,7 @@ public sealed class LibraryDatabase
         cmd.CommandText = """
             UPDATE media SET pixel_width=$width, pixel_height=$height
             WHERE id=$id AND modified_ticks=$modified AND size=$size
-              AND pixel_width=0 AND pixel_height=0 AND missing=0;
+              AND (pixel_width=0 OR pixel_height=0) AND missing=0;
             """;
         var id = cmd.Parameters.Add("$id", SqliteType.Integer);
         var modified = cmd.Parameters.Add("$modified", SqliteType.Integer);
@@ -589,6 +589,27 @@ public sealed class LibraryDatabase
             FROM media WHERE id=$id;
             """;
         cmd.Parameters.AddWithValue("$id", mediaId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+        return new MediaEntry(reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2),
+            reader.GetString(3), (MediaKind)reader.GetInt32(4), reader.GetInt64(5),
+            reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetInt32(7),
+            reader.IsDBNull(8) ? null : reader.GetInt32(8) != 0, reader.GetInt64(9) != 0,
+            reader.GetInt64(10), reader.GetInt32(11), reader.GetInt32(12));
+    }
+
+    public async Task<MediaEntry?> GetByPathAsync(string fullPath, CancellationToken ct = default)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT id,source_id,path,file_name,kind,size,modified_ticks,rating_raw,
+                favorite_override,
+                COALESCE(favorite_override,CASE WHEN rating_raw BETWEEN 63 AND 99 THEN 1 ELSE 0 END),
+                created_ticks, pixel_width, pixel_height
+            FROM media WHERE path=$path COLLATE NOCASE AND missing=0;
+            """;
+        cmd.Parameters.AddWithValue("$path", fullPath);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return null;
         return new MediaEntry(reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2),

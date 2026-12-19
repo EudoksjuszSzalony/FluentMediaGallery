@@ -268,9 +268,11 @@
                                        HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
                                 <TextBlock Text="{Binding Heart}" Foreground="IndianRed" FontSize="20"
                                            HorizontalAlignment="Right" VerticalAlignment="Top" Margin="5"/>
-                                <FontIcon Glyph="&#xE768;" FontSize="16" Foreground="White"
-                                          HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="6"
-                                          Visibility="{Binding VideoMarkVisibility}"/>
+                                <Border Background="#B0181B20" CornerRadius="4" Padding="5,3"
+                                        HorizontalAlignment="Left" VerticalAlignment="Top" Margin="5"
+                                        IsHitTestVisible="False" Visibility="{Binding VideoMarkVisibility}">
+                                    <FontIcon Glyph="&#xE714;" FontSize="14" Foreground="White"/>
+                                </Border>
                             </Grid>
                         </Border>
                     </DataTemplate>
@@ -328,6 +330,11 @@
                                                   Background="#25272B">
                                                 <Image Source="{Binding Media.Thumbnail}"
                                                        Stretch="Uniform"/>
+                                                <Border Background="#B0181B20" CornerRadius="4" Padding="5,3"
+                                                        HorizontalAlignment="Left" VerticalAlignment="Top" Margin="5"
+                                                        IsHitTestVisible="False" Visibility="{Binding Media.VideoMarkVisibility}">
+                                                    <FontIcon Glyph="&#xE714;" FontSize="14" Foreground="White"/>
+                                                </Border>
                                                 <TextBlock Text="{Binding Media.Heart}"
                                                            HorizontalAlignment="Right" VerticalAlignment="Top"
                                                            FontSize="19" Foreground="IndianRed" Margin="4"/>

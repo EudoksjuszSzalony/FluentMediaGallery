@@ -31,6 +31,20 @@ Check(FavoriteRatingPolicy.IsFavorite(true, 1), "override true wins over file");
 Check(!FavoriteRatingPolicy.IsFavorite(false, 75), "override false wins over file");
 Check(MediaFormats.Identify(@"\\NAS\Photos\video.MKV") == MediaKind.Video, "UNC videos are recognized");
 
+var portraitSlots = RiverRowPolicy.Pack(Enumerable.Repeat(9d / 16, 300).ToArray(), 2016);
+var portraitRows = portraitSlots.GroupBy(p => p.Row).ToArray();
+Check(portraitRows.Length < 20 && portraitRows.Take(portraitRows.Length - 1).All(r => r.Count() == 18),
+    "wide river packs 18 portrait tiles per full row, no eight-tile cap or singleton rows");
+Check(portraitSlots.Select(p => p.Index).SequenceEqual(Enumerable.Range(0, 300)) &&
+      portraitSlots.All(p => p.Left + p.Width <= 2016.001),
+    "river preserves order and never overflows available width");
+var variedSlots = RiverRowPolicy.Pack(new[] { 9d / 16, 1d, 16d / 9, 40d, 1d / 10 }, 1000);
+Check(Math.Abs(variedSlots[0].Width / RiverRowPolicy.Height - 9d / 16) < 0.00001 &&
+      variedSlots[1].Width == RiverRowPolicy.Height &&
+      Math.Abs(variedSlots[2].Width / RiverRowPolicy.Height - 16d / 9) < 0.00001 &&
+      variedSlots[3].Width == 1000,
+    "river respects portrait, square, landscape and fits extreme panoramas");
+
 var temp = Path.Combine(Path.GetTempPath(), "FluentMediaGallery-Smoke-" + Guid.NewGuid().ToString("N"));
 var root = Path.Combine(temp, "Media");
 Directory.CreateDirectory(root);
@@ -143,6 +157,9 @@ try
         "filtered count follows search");
     var firstPage = await database.GetPageAsync(0, 100);
     var photo = firstPage.Single(x => x.Name == "one.jpg");
+    Check((await database.GetByPathAsync(photo.FullPath))?.Id == photo.Id &&
+        await database.GetByPathAsync(Path.Combine(root, "unindexed.jpg")) is null,
+        "Explorer lookup resolves only registered media without adding entries");
     Check(photo.PixelWidth == 0 && photo.PixelHeight == 0,
         "dimensions start uncached without source file decoding");
     Check(await database.CacheImageDimensionsAsync(new[]

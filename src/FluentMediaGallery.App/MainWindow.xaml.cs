@@ -306,8 +306,7 @@ public sealed partial class MainWindow : Window
         var token = _dimensionProbeCancellation.Token;
         var generation = _queryVersion;
         if (_layoutKey != "river") return;
-        var visible = _rows.Where(row => row.Entry.Kind == MediaKind.Photo &&
-            (row.Entry.PixelWidth <= 0 || row.Entry.PixelHeight <= 0)).ToArray();
+        var visible = _rows.Where(row => row.Entry.PixelWidth <= 0 || row.Entry.PixelHeight <= 0).ToArray();
         if (visible.Length == 0) return;
 
         // Do not await this work from painting, scrolling, or timeline handlers.
@@ -1377,7 +1376,9 @@ public sealed partial class MainWindow : Window
                 context, () => _ = LoadPageAsync());
             _openViewers.Add(viewer);
             viewer.Closed += (_, _) => _openViewers.Remove(viewer);
+            var maximize = WindowPlacementStore.IsMaximized(this);
             viewer.Activate();
+            WindowPlacementStore.RestoreAndTrack(viewer, maximize);
             await viewer.OpenAtAsync(offset, media.Id);
         }
         catch (Exception ex)

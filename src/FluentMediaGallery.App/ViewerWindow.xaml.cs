@@ -49,6 +49,7 @@ public sealed partial class ViewerWindow : Window
     private bool _navigating;
     private bool _writeConfirmed;
     private bool _ready;
+    private bool _externalFile;
     private bool _detailsVisible;
     private double _imageWidth;
     private double _imageHeight;
@@ -143,6 +144,49 @@ public sealed partial class ViewerWindow : Window
             }
             finally { CloseVideo(); }
         };
+    }
+
+    /// <summary>Open an Explorer-selected file without registering its folder or scanning siblings.</summary>
+    public async Task OpenExternalAsync(string path)
+    {
+        _ready = true;
+        _externalFile = true;
+        _navigating = true;
+        try
+        {
+            var media = await Task.Run(async () =>
+            {
+                var fullPath = Path.GetFullPath(path);
+                var kind = MediaFormats.Identify(fullPath)
+                    ?? throw new NotSupportedException("Nieobsługiwane rozszerzenie pliku.");
+                var info = new FileInfo(fullPath);
+                if (!info.Exists) throw new FileNotFoundException("Plik nie jest dostępny.", fullPath);
+                MediaEntry? indexed = null;
+                if (File.Exists(_database.DatabasePath))
+                {
+                    try { indexed = await _database.GetByPathAsync(fullPath); }
+                    catch (Exception ex) { Debug.WriteLine("External file index lookup: " + ex.Message); }
+                }
+                return indexed ?? new MediaEntry(0, 0, fullPath, info.Name, kind,
+                    info.Length, info.LastWriteTimeUtc.Ticks, null, null, false,
+                    info.CreationTimeUtc.Ticks);
+            });
+            if (!_ready) return;
+            _total = 1;
+            _offset = 0;
+            _loadedPageStart = 0;
+            _currentPage.Add(new MediaRow(media));
+            await ShowCurrentAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_ready)
+            {
+                FileTitle.Text = Path.GetFileName(path);
+                ImageMessage.Text = "Nie można otworzyć pliku: " + ex.Message;
+            }
+        }
+        finally { _navigating = false; }
     }
 
     public async Task OpenAtAsync(long offset, long? expectedMediaId = null)
@@ -258,9 +302,12 @@ public sealed partial class ViewerWindow : Window
             _videoSource is not null;
         _selectedMediaId = media.Id;
         FileTitle.Text = media.Name;
-        ContextTitle.Text = $"{_offset + 1:N0} / {_total:N0} · {GetContextLabel()} · {_context.SortKey}";
+        ContextTitle.Text = _externalFile ? "Plik otwarty z Eksploratora" :
+            $"{_offset + 1:N0} / {_total:N0} · {GetContextLabel()} · {_context.SortKey}";
         FavoriteButton.Content = media.IsFavorite ? "♥ W ulubionych (L)" : "♡ Dodaj do ulubionych (L)";
-        FavoriteButton.IsEnabled = true;
+        FavoriteButton.IsEnabled = media.Id > 0;
+        if (_externalFile && media.Id <= 0)
+            FavoriteButton.Content = "Poza biblioteką";
         PreviousButton.IsEnabled = _offset > 0;
         NextButton.IsEnabled = _offset + 1 < _total;
         DetailsNameText.Text = media.Name;
@@ -1247,23 +1294,21 @@ public sealed partial class ViewerWindow : Window
     private void NextPointerExited(object sender, PointerRoutedEventArgs e)
         => FadeButton(NextButton, ref _nextFade, 0);
 
+    private MediaEntry? DisplayedEntry =>
+        _selectedLocalIndex >= 0 && _selectedLocalIndex < _currentPage.Count &&
+        (_externalFile || _selectedMediaId > 0) &&
+        _currentPage[_selectedLocalIndex].Entry.Id == _selectedMediaId
+            ? _currentPage[_selectedLocalIndex].Entry : null;
+
     private void CopyPath_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedMediaId <= 0) return;
-        _ = CopyPathAsync();
-    }
-
-    private async Task CopyPathAsync()
-    {
-        var mediaId = _selectedMediaId;
+        if (!_ready || DisplayedEntry is not { } entry) return;
         try
         {
-            var entry = await _database.GetByIdAsync(mediaId);
-            if (entry is null || !_ready) return;
             var package = new DataPackage();
             package.SetText(entry.FullPath);
             Clipboard.SetContent(package);
-            if (_selectedMediaId == mediaId) ImageMessage.Text = "Skopiowano ścieżkę pliku.";
+            ImageMessage.Text = "Skopiowano ścieżkę pliku.";
         }
         catch (Exception ex)
         {
@@ -1271,13 +1316,11 @@ public sealed partial class ViewerWindow : Window
         }
     }
 
-    private async void Explorer_Click(object sender, RoutedEventArgs e)
+    private void Explorer_Click(object sender, RoutedEventArgs e)
     {
-        if (_selectedMediaId <= 0) return;
+        if (!_ready || DisplayedEntry is not { } entry) return;
         try
         {
-            var entry = await _database.GetByIdAsync(_selectedMediaId);
-            if (entry is null || !_ready) return;
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
@@ -1291,4 +1334,3 @@ public sealed partial class ViewerWindow : Window
         }
     }
 }
-
