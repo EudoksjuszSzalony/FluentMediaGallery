@@ -163,7 +163,7 @@ public sealed class ShellThumbnailCache
         try
         {
             if (!Directory.Exists(CacheRoot) ||
-                (File.GetAttributes(CacheRoot) & FileAttributes.ReparsePoint) != 0) return;
+                (File.GetAttributes(CacheRoot) & System.IO.FileAttributes.ReparsePoint) != 0) return;
 
             // Never descend into junctions or symbolic links in the cache.
             var prefix = Path.GetFullPath(CacheRoot).TrimEnd(Path.DirectorySeparatorChar)
@@ -171,12 +171,12 @@ public sealed class ShellThumbnailCache
             var items = Directory.EnumerateFiles(CacheRoot, "*.png", new EnumerationOptions
                 {
                     RecurseSubdirectories = true,
-                    AttributesToSkip = FileAttributes.ReparsePoint,
+                    AttributesToSkip = System.IO.FileAttributes.ReparsePoint,
                     IgnoreInaccessible = true
                 })
                 .Select(path => new FileInfo(path))
                 .Where(f => f.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                            && (f.Attributes & FileAttributes.ReparsePoint) == 0)
+                            && (f.Attributes & System.IO.FileAttributes.ReparsePoint) == 0)
                 .OrderBy(f => f.LastWriteTimeUtc)
                 .ToList();
 
