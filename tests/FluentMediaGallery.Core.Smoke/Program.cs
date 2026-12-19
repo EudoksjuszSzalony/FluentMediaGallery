@@ -31,10 +31,16 @@ Check(FavoriteRatingPolicy.IsFavorite(true, 1), "override true wins over file");
 Check(!FavoriteRatingPolicy.IsFavorite(false, 75), "override false wins over file");
 Check(MediaFormats.Identify(@"\\NAS\Photos\video.MKV") == MediaKind.Video, "UNC videos are recognized");
 
+Check(Math.Abs(CenteredZoomPolicy.Offset(800, 1000, 0, 1, 2) - 300) < 0.001,
+    "zoom from centered fit to larger image keeps its center");
+Check(Math.Abs(CenteredZoomPolicy.Offset(800, 600, 300, 2, 3) - 600) < 0.001,
+    "zoom preserves the currently viewed center after panning");
+Check(CenteredZoomPolicy.Offset(800, 1000, 200, 2, 0.5) == 0,
+    "zoom out to smaller centered image clamps offset to zero");
 var portraitSlots = RiverRowPolicy.Pack(Enumerable.Repeat(9d / 16, 300).ToArray(), 2016);
 var portraitRows = portraitSlots.GroupBy(p => p.Row).ToArray();
-Check(portraitRows.Length < 20 && portraitRows.Take(portraitRows.Length - 1).All(r => r.Count() == 18),
-    "wide river packs 18 portrait tiles per full row, no eight-tile cap or singleton rows");
+Check(portraitRows.Length == 24 && portraitRows.Take(portraitRows.Length - 1).All(r => r.Count() == 13),
+    "wide river packs 13 portrait tiles per full row, no eight-tile cap or singleton rows");
 Check(portraitSlots.Select(p => p.Index).SequenceEqual(Enumerable.Range(0, 300)) &&
       portraitSlots.All(p => p.Left + p.Width <= 2016.001),
     "river preserves order and never overflows available width");
@@ -160,6 +166,9 @@ try
     Check((await database.GetByPathAsync(photo.FullPath))?.Id == photo.Id &&
         await database.GetByPathAsync(Path.Combine(root, "unindexed.jpg")) is null,
         "Explorer lookup resolves only registered media without adding entries");
+    var externalPage = await database.GetByPathsAsync(new[] { photo.FullPath.ToUpperInvariant(), Path.Combine(root, "unindexed.jpg") });
+    Check(externalPage.Count == 1 && externalPage[0].Id == photo.Id,
+        "bounded external page metadata lookup is case insensitive and does not add files");
     Check(photo.PixelWidth == 0 && photo.PixelHeight == 0,
         "dimensions start uncached without source file decoding");
     Check(await database.CacheImageDimensionsAsync(new[]

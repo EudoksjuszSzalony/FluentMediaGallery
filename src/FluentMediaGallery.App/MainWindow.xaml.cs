@@ -571,10 +571,10 @@ public sealed partial class MainWindow : Window
         if (_layoutKey != "river")
         {
             var wrap = MediaItems.ItemsPanelRoot as ItemsWrapGrid;
-            var width = wrap?.ItemWidth > 0 ? wrap.ItemWidth : 184d;
+            var width = wrap?.ItemWidth > 0 ? wrap.ItemWidth : 260d;
             var columns = Math.Max(1, (int)Math.Floor(
                 Math.Max(width, MediaItems.ActualWidth - 16) / width));
-            var height = wrap?.ItemHeight > 0 ? wrap.ItemHeight : 184d;
+            var height = wrap?.ItemHeight > 0 ? wrap.ItemHeight : 260d;
             return Math.Min(_rows.Count - 1,
                 (int)(pixels / height) * columns);
         }
@@ -702,8 +702,8 @@ public sealed partial class MainWindow : Window
     private (double Height, int Columns) SquareGeometry()
     {
         var grid = MediaItems.ItemsPanelRoot as ItemsWrapGrid;
-        var width = grid?.ItemWidth > 0 ? grid.ItemWidth : 184d;
-        var height = grid?.ItemHeight > 0 ? grid.ItemHeight : 184d;
+        var width = grid?.ItemWidth > 0 ? grid.ItemWidth : 260d;
+        var height = grid?.ItemHeight > 0 ? grid.ItemHeight : 260d;
         var columns = Math.Max(1, (int)Math.Floor(
             Math.Max(width, MediaItems.ActualWidth - 16) / width));
         return (height, columns);
@@ -909,7 +909,7 @@ public sealed partial class MainWindow : Window
     {
         if (MediaItems.ItemsPanelRoot is not ItemsWrapGrid grid || width < 180) return;
         var available = Math.Max(180, width - 16);
-        var count = Math.Max(1, (int)Math.Floor(available / 186));
+        var count = Math.Max(1, (int)Math.Floor(available / 260));
         grid.ItemWidth = Math.Floor(available / count);
         grid.ItemHeight = grid.ItemWidth;
     }

@@ -50,6 +50,8 @@ public sealed partial class ViewerWindow : Window
     private bool _writeConfirmed;
     private bool _ready;
     private bool _externalFile;
+    private IReadOnlyList<string> _externalPaths = Array.Empty<string>();
+    private bool _externalViewOrder;
     private bool _detailsVisible;
     private double _imageWidth;
     private double _imageHeight;
@@ -116,6 +118,10 @@ public sealed partial class ViewerWindow : Window
         VideoSeekSlider.AddHandler(UIElement.PointerCanceledEvent,
             new PointerEventHandler(VideoSeek_Canceled), true);
         Filmstrip.ItemsSource = _currentPage;
+        _filmstripVisible = ViewerPreferences.ReadFilmstrip();
+        FilmstripRow.Height = new GridLength(_filmstripVisible ? 90 : 0);
+        FilmstripBorder.Visibility = _filmstripVisible ? Visibility.Visible : Visibility.Collapsed;
+        UpdateFilmstripLabels();
 
         ViewerRoot.AddHandler(UIElement.KeyDownEvent,
             new KeyEventHandler(Viewer_KeyDown), true);
@@ -146,47 +152,80 @@ public sealed partial class ViewerWindow : Window
         };
     }
 
-    /// <summary>Open an Explorer-selected file without registering its folder or scanning siblings.</summary>
-    public async Task OpenExternalAsync(string path)
+    /// <summary>Open a frozen snapshot of the Explorer folder without indexing it.</summary>
+    public async Task OpenExternalAsync(string path, Task<ExplorerFolderSnapshot> snapshotTask)
     {
         _ready = true;
         _externalFile = true;
         _navigating = true;
         try
         {
-            var media = await Task.Run(async () =>
-            {
-                var fullPath = Path.GetFullPath(path);
-                var kind = MediaFormats.Identify(fullPath)
-                    ?? throw new NotSupportedException("Nieobsługiwane rozszerzenie pliku.");
-                var info = new FileInfo(fullPath);
-                if (!info.Exists) throw new FileNotFoundException("Plik nie jest dostępny.", fullPath);
-                MediaEntry? indexed = null;
-                if (File.Exists(_database.DatabasePath))
-                {
-                    try { indexed = await _database.GetByPathAsync(fullPath); }
-                    catch (Exception ex) { Debug.WriteLine("External file index lookup: " + ex.Message); }
-                }
-                return indexed ?? new MediaEntry(0, 0, fullPath, info.Name, kind,
-                    info.Length, info.LastWriteTimeUtc.Ticks, null, null, false,
-                    info.CreationTimeUtc.Ticks);
-            });
+            var fullPath = Path.GetFullPath(path);
+            FileTitle.Text = Path.GetFileName(fullPath);
+            LoadingIndicator.IsActive = true;
+            var snapshot = await snapshotTask;
             if (!_ready) return;
-            _total = 1;
-            _offset = 0;
-            _loadedPageStart = 0;
-            _currentPage.Add(new MediaRow(media));
+            _externalPaths = snapshot.Paths;
+            _externalViewOrder = snapshot.IsExplorerOrder;
+            _total = _externalPaths.Count;
+            _offset = Math.Max(0, Array.FindIndex(_externalPaths.ToArray(),
+                p => string.Equals(p, fullPath, StringComparison.OrdinalIgnoreCase)));
+            _loadedPageStart = -1;
             await ShowCurrentAsync();
         }
         catch (Exception ex)
         {
             if (_ready)
             {
+                LoadingIndicator.IsActive = false;
                 FileTitle.Text = Path.GetFileName(path);
                 ImageMessage.Text = "Nie można otworzyć pliku: " + ex.Message;
             }
         }
         finally { _navigating = false; }
+    }
+
+    private async Task<IReadOnlyList<MediaEntry>> ReadExternalPageAsync(int pageStart)
+    {
+        var paths = _externalPaths.Skip(pageStart).Take(PageSize).ToArray();
+        return await Task.Run(async () =>
+        {
+            var result = new List<MediaEntry>(paths.Length);
+            var indexed = new Dictionary<string, MediaEntry>(StringComparer.OrdinalIgnoreCase);
+            if (File.Exists(_database.DatabasePath))
+            {
+                try
+                {
+                    foreach (var item in await _database.GetByPathsAsync(paths))
+                        indexed[item.FullPath] = item;
+                }
+                catch (Exception ex) { Debug.WriteLine("External page lookup: " + ex.Message); }
+            }
+
+            foreach (var path in paths)
+            {
+                if (indexed.TryGetValue(path, out var item))
+                {
+                    result.Add(item);
+                    continue;
+                }
+                long size = 0, modified = 0, created = 0;
+                try
+                {
+                    var info = new FileInfo(path);
+                    size = info.Length;
+                    modified = info.LastWriteTimeUtc.Ticks;
+                    created = info.CreationTimeUtc.Ticks;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Preserve the frozen slot even if the file disappears.
+                }
+                result.Add(new MediaEntry(0, 0, path, Path.GetFileName(path),
+                    MediaFormats.Identify(path) ?? MediaKind.Photo, size, modified, null, null, false, created));
+            }
+            return (IReadOnlyList<MediaEntry>)result;
+        });
     }
 
     public async Task OpenAtAsync(long offset, long? expectedMediaId = null)
@@ -262,7 +301,8 @@ public sealed partial class ViewerWindow : Window
         // Rebuilding the collection on every photo was causing the filmstrip to blink.
         if (_loadedPageStart != pageStart)
         {
-            var pageItems = await _database.GetPageAsync(pageStart, PageSize, _context.FavoritesOnly,
+            var pageItems = _externalFile ? await ReadExternalPageAsync(pageStart) :
+                await _database.GetPageAsync(pageStart, PageSize, _context.FavoritesOnly,
                 _context.Search, sourceId: _context.SourceId, folderPath: _context.FolderPath,
                 sortKey: _context.SortKey);
             if (ticket != _loadVersion || !_ready) return;
@@ -298,11 +338,12 @@ public sealed partial class ViewerWindow : Window
         var media = _currentPage[localIndex].Entry;
         // A metadata-only refresh (e.g. toggling the heart) must not restart
         // the currently playing video or lose its playback position.
-        bool keepVideo = media.Kind == MediaKind.Video && _selectedMediaId == media.Id &&
+        bool keepVideo = media.Kind == MediaKind.Video && media.Id > 0 && _selectedMediaId == media.Id &&
             _videoSource is not null;
         _selectedMediaId = media.Id;
         FileTitle.Text = media.Name;
-        ContextTitle.Text = _externalFile ? "Plik otwarty z Eksploratora" :
+        ContextTitle.Text = _externalFile ? $"{_offset + 1:N0} / {_total:N0} · " +
+            (_externalViewOrder ? "Kolejność Eksploratora" : "Folder · nazwa ↑") :
             $"{_offset + 1:N0} / {_total:N0} · {GetContextLabel()} · {_context.SortKey}";
         FavoriteButton.Content = media.IsFavorite ? "♥ W ulubionych (L)" : "♡ Dodaj do ulubionych (L)";
         FavoriteButton.IsEnabled = media.Id > 0;
@@ -859,8 +900,14 @@ public sealed partial class ViewerWindow : Window
         _updatingZoom = true;
         try
         {
-            ZoomScroll.ChangeView(fitting ? 0d : null, fitting ? 0d : null,
-                (float)target, disableAnimation: !animate);
+            var viewportWidth = ZoomScroll.ViewportWidth > 0 ? ZoomScroll.ViewportWidth : ZoomScroll.ActualWidth;
+            var viewportHeight = ZoomScroll.ViewportHeight > 0 ? ZoomScroll.ViewportHeight : ZoomScroll.ActualHeight;
+            var oldFactor = ZoomScroll.ZoomFactor;
+            var x = fitting ? 0d : CenteredZoomPolicy.Offset(_imageWidth * ImageBaseScale,
+                viewportWidth, ZoomScroll.HorizontalOffset, oldFactor, target);
+            var y = fitting ? 0d : CenteredZoomPolicy.Offset(_imageHeight * ImageBaseScale,
+                viewportHeight, ZoomScroll.VerticalOffset, oldFactor, target);
+            ZoomScroll.ChangeView(x, y, (float)target, disableAnimation: !animate);
             var display = Math.Clamp(_currentPercent, ZoomSlider.Minimum, ZoomSlider.Maximum);
             ZoomSlider.Value = display;
             ZoomLabel.Text = $"{_currentPercent:0}%";
@@ -883,7 +930,7 @@ public sealed partial class ViewerWindow : Window
         if (!_ready || _updatingZoom || _imageWidth <= 0) return;
         // An intermediate notification from the old zoom must not replace
         // the intended fit percentage while a new photo is being fitted.
-        if (FullImage.Opacity == 0 || (_fitToWindow && e.IsIntermediate)) return;
+        if (FullImage.Opacity == 0 || e.IsIntermediate) return;
         _currentPercent = ZoomScroll.ZoomFactor * ImageBaseScale * 100;
         _updatingZoom = true;
         try
@@ -1048,8 +1095,14 @@ public sealed partial class ViewerWindow : Window
                     FilmstripRow.Height = new GridLength(0);
                 });
         }
-        FilmstripButton.Content = showing ? "Pasek ✓ (F)" : "Pasek (F)";
-        BottomFilmstripIcon.Glyph = showing ? "\uE70D" : "\uE70E";
+        ViewerPreferences.SaveFilmstrip(showing);
+        UpdateFilmstripLabels();
+    }
+
+    private void UpdateFilmstripLabels()
+    {
+        FilmstripButton.Content = _filmstripVisible ? "Pasek ✓ (F)" : "Pasek (F)";
+        BottomFilmstripIcon.Glyph = _filmstripVisible ? "\uE70D" : "\uE70E";
     }
 
     private void DetailsToggle_Click(object sender, RoutedEventArgs e)

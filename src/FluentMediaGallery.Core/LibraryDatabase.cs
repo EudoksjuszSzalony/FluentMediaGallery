@@ -619,6 +619,37 @@ public sealed class LibraryDatabase
             reader.GetInt64(10), reader.GetInt32(11), reader.GetInt32(12));
     }
 
+    /// <summary>Read indexed metadata for a bounded external-viewer page, without adding files.</summary>
+    public async Task<IReadOnlyList<MediaEntry>> GetByPathsAsync(IReadOnlyList<string> paths, CancellationToken ct = default)
+    {
+        if (paths.Count == 0) return Array.Empty<MediaEntry>();
+        if (paths.Count > 500) throw new ArgumentOutOfRangeException(nameof(paths));
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        var parameters = new string[paths.Count];
+        for (int i = 0; i < paths.Count; i++)
+        {
+            parameters[i] = "$p" + i;
+            cmd.Parameters.AddWithValue(parameters[i], paths[i]);
+        }
+        cmd.CommandText = """
+            SELECT id,source_id,path,file_name,kind,size,modified_ticks,rating_raw,
+                favorite_override,
+                COALESCE(favorite_override,CASE WHEN rating_raw BETWEEN 63 AND 99 THEN 1 ELSE 0 END),
+                created_ticks, pixel_width, pixel_height
+            FROM media WHERE path COLLATE NOCASE IN (
+            """ + string.Join(",", parameters) + ") AND missing=0;";
+        var result = new List<MediaEntry>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            result.Add(new MediaEntry(reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2),
+                reader.GetString(3), (MediaKind)reader.GetInt32(4), reader.GetInt64(5),
+                reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetInt32(7),
+                reader.IsDBNull(8) ? null : reader.GetInt32(8) != 0, reader.GetInt64(9) != 0,
+                reader.GetInt64(10), reader.GetInt32(11), reader.GetInt32(12)));
+        return result;
+    }
+
     // This persists the user's choice first. File metadata synchronization is handled by FavoritesService.
     public async Task SetFavoriteOverrideAsync(long mediaId, bool? favorite, CancellationToken ct = default)
     {

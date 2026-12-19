@@ -245,7 +245,7 @@
                       ScrollViewer.VerticalScrollBarVisibility="Hidden">
                 <GridView.ItemsPanel>
                     <ItemsPanelTemplate>
-                        <ItemsWrapGrid Orientation="Horizontal" ItemWidth="184" ItemHeight="184"/>
+                        <ItemsWrapGrid Orientation="Horizontal" ItemWidth="260" ItemHeight="260"/>
                     </ItemsPanelTemplate>
                 </GridView.ItemsPanel>
                 <GridView.ItemContainerStyle>

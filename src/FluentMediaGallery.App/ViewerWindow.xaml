@@ -132,14 +132,14 @@
                        TextAlignment="Center" TextWrapping="Wrap"
                        VerticalAlignment="Bottom" HorizontalAlignment="Center"
                        Margin="20" MaxWidth="800"/>
-            <Grid Grid.Column="0" Width="46" HorizontalAlignment="Left" Background="Transparent"
+            <Grid Grid.Column="0" Width="46" Height="98" VerticalAlignment="Center" HorizontalAlignment="Left" Background="Transparent"
                   PointerEntered="PreviousPointerEntered" PointerExited="PreviousPointerExited">
                 <Button x:Name="PreviousButton" Content="❮" FontSize="18"
                         Width="34" Height="50" Opacity="0" CornerRadius="7"
                         HorizontalAlignment="Center" VerticalAlignment="Center"
                         Click="Previous_Click"/>
             </Grid>
-            <Grid Grid.Column="0" Width="46" HorizontalAlignment="Right" Background="Transparent"
+            <Grid Grid.Column="0" Width="46" Height="98" VerticalAlignment="Center" HorizontalAlignment="Right" Background="Transparent"
                   PointerEntered="NextPointerEntered" PointerExited="NextPointerExited">
                 <Button x:Name="NextButton" Content="❯" FontSize="18"
                         Width="34" Height="50" Opacity="0" CornerRadius="7"

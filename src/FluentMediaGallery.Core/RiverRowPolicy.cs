@@ -5,7 +5,7 @@ public sealed record RiverPlacement(int Index, int Row, double Left, double Widt
 /// <summary>Fixed-height, order-preserving packing independent of WinUI.</summary>
 public static class RiverRowPolicy
 {
-    public const double Height = 192;
+    public const double Height = 270;
     public const double Gap = 3;
 
     public static IReadOnlyList<RiverPlacement> Pack(IReadOnlyList<double> ratios, double width)

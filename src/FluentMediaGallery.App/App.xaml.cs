@@ -20,6 +20,7 @@ public partial class App : Application
             .FirstOrDefault(arg => MediaFormats.Identify(arg) is not null);
         if (file is not null)
         {
+            var snapshot = ExplorerFolderSnapshot.CaptureAsync(file);
             var database = new LibraryDatabase();
             var viewer = new ViewerWindow(database,
                 new FavoritesService(database, new ShellRatingReader(), new ShellRatingWriter()),
@@ -27,7 +28,7 @@ public partial class App : Application
             _mainWindow = viewer;
             viewer.Activate();
             WindowPlacementStore.RestoreAndTrack(viewer);
-            await viewer.OpenExternalAsync(file);
+            await viewer.OpenExternalAsync(file, snapshot);
             return;
         }
 
