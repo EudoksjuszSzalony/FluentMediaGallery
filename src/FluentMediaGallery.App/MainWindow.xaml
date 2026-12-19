@@ -139,7 +139,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBox x:Name="SourcePath" Grid.Column="0"
-                                 PlaceholderText="C:\Zdjęcia lub \\NAS\Udział\Media"
+                                 PlaceholderText="D:\ lub \\NAS\Udział"
                                  TextWrapping="NoWrap"/>
                         <Button x:Name="BrowseSourceButton" Grid.Column="1"
                                 Click="BrowseSource_Click" ToolTipService.ToolTip="Wybierz folder"
@@ -152,6 +152,8 @@
                     </Grid>
                     <Button x:Name="AddSourceButton" Content="Dodaj wskazaną lokalizację"
                             HorizontalAlignment="Stretch" Click="AddSource_Click"/>
+                    <Button x:Name="AddDriveButton" Content="Dodaj cały dysk" HorizontalAlignment="Stretch"
+                            Click="AddDrive_Click" ToolTipService.ToolTip="Wybierz katalog główny dysku"/>
                     <TextBlock Text="Indeksowane są tylko wybrane lokalizacje."
                                FontSize="10" TextWrapping="Wrap"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -243,37 +245,32 @@
                       ScrollViewer.VerticalScrollBarVisibility="Hidden">
                 <GridView.ItemsPanel>
                     <ItemsPanelTemplate>
-                        <ItemsWrapGrid Orientation="Horizontal" ItemWidth="184" ItemHeight="202"/>
+                        <ItemsWrapGrid Orientation="Horizontal" ItemWidth="184" ItemHeight="184"/>
                     </ItemsPanelTemplate>
                 </GridView.ItemsPanel>
+                <GridView.ItemContainerStyle>
+                    <Style TargetType="GridViewItem">
+                        <Setter Property="Padding" Value="0"/>
+                        <Setter Property="Margin" Value="0"/>
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                        <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+                    </Style>
+                </GridView.ItemContainerStyle>
                 <GridView.ItemTemplate>
                     <DataTemplate>
-                        <Border Height="192" Padding="5" Margin="3" CornerRadius="8"
-                                HorizontalAlignment="Stretch"
-                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                        <Border Margin="2" CornerRadius="3"
+                                Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
+                                ToolTipService.ToolTip="{Binding Name}">
                             <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="142"/>
-                                    <RowDefinition Height="*"/>
-                                </Grid.RowDefinitions>
-                                <Grid Grid.Row="0" Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}">
-                                    <TextBlock Text="{Binding TypeMark}" FontSize="40" Opacity="0.2"
-                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    <Image Source="{Binding Thumbnail}" Stretch="UniformToFill"
-                                           HorizontalAlignment="Stretch" Height="142"/>
-                                    <Border Background="#AA202020" CornerRadius="4" HorizontalAlignment="Right"
-                                            VerticalAlignment="Bottom" Margin="4" Padding="5,2">
-                                        <TextBlock Text="{Binding Description}" FontSize="11" Foreground="White"/>
-                                    </Border>
-                                    <TextBlock Text="{Binding Heart}" Foreground="IndianRed" FontSize="23"
-                                               HorizontalAlignment="Right" VerticalAlignment="Top" Margin="6"/>
-                                </Grid>
-                                <StackPanel Grid.Row="1" Spacing="2" Margin="3,5,3,0">
-                                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"
-                                               FontWeight="SemiBold" FontSize="12"/>
-                                    <TextBlock Text="{Binding SizeText}" FontSize="11"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                </StackPanel>
+                                <TextBlock Text="{Binding TypeMark}" FontSize="32" Opacity="0.22"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                <Image Source="{Binding Thumbnail}" Stretch="UniformToFill"
+                                       HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+                                <TextBlock Text="{Binding Heart}" Foreground="IndianRed" FontSize="20"
+                                           HorizontalAlignment="Right" VerticalAlignment="Top" Margin="5"/>
+                                <FontIcon Glyph="&#xE768;" FontSize="16" Foreground="White"
+                                          HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="6"
+                                          Visibility="{Binding VideoMarkVisibility}"/>
                             </Grid>
                         </Border>
                     </DataTemplate>
@@ -322,14 +319,15 @@
                                         <Button Click="RiverTile_Click" Tag="{Binding Media}"
                                                 Width="{Binding Width}" Height="{Binding Height}"
                                                 Margin="0" Padding="0" BorderThickness="0"
-                                                CornerRadius="3" Background="Transparent">
+                                                CornerRadius="3" Background="Transparent"
+                                                ToolTipService.ToolTip="{Binding Media.Name}">
                                             <Button.RenderTransform>
                                                 <TranslateTransform X="{Binding Left}" Y="{Binding Top}"/>
                                             </Button.RenderTransform>
                                             <Grid Width="{Binding ImageWidth}" Height="{Binding ImageHeight}"
-                                                  Background="#484C51">
+                                                  Background="#25272B">
                                                 <Image Source="{Binding Media.Thumbnail}"
-                                                       Stretch="UniformToFill"/>
+                                                       Stretch="Uniform"/>
                                                 <TextBlock Text="{Binding Media.Heart}"
                                                            HorizontalAlignment="Right" VerticalAlignment="Top"
                                                            FontSize="19" Foreground="IndianRed" Margin="4"/>

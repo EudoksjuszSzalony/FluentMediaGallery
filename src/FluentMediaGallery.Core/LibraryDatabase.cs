@@ -136,6 +136,25 @@ public sealed class LibraryDatabase
             index.CommandText = "CREATE INDEX IF NOT EXISTS ix_media_created ON media(missing, created_ticks DESC, id DESC);";
             await index.ExecuteNonQueryAsync(ct);
         }
+        // Geometry from the previous GDI header reader ignored EXIF
+        // orientation. Invalidate only derived photo dimensions once.
+        using (var version = connection.CreateCommand())
+        {
+            version.CommandText = "PRAGMA user_version;";
+            if (Convert.ToInt32(await version.ExecuteScalarAsync(ct)) < 1)
+            {
+                await using var tx = await connection.BeginTransactionAsync(ct);
+                using var migrate = connection.CreateCommand();
+                migrate.Transaction = (SqliteTransaction)tx;
+                migrate.CommandText = """
+                    UPDATE media SET pixel_width=0,pixel_height=0
+                    WHERE kind=1 AND (pixel_width<>0 OR pixel_height<>0);
+                    PRAGMA user_version=1;
+                    """;
+                await migrate.ExecuteNonQueryAsync(ct);
+                await tx.CommitAsync(ct);
+            }
+        }
     }
 
 
@@ -144,6 +163,9 @@ public sealed class LibraryDatabase
         if (string.IsNullOrWhiteSpace(path))
             throw new ArgumentException("Folder path cannot be empty.", nameof(path));
         var expanded = Environment.ExpandEnvironmentVariables(path.Trim());
+        // A bare drive letter means its root, not the process drive-relative cwd.
+        if (OperatingSystem.IsWindows() && expanded.Length == 2 &&
+            char.IsAsciiLetter(expanded[0]) && expanded[1] == ':') expanded += "\\";
         if (!Path.IsPathFullyQualified(expanded))
             throw new ArgumentException("Folder must be an absolute path.", nameof(path));
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(expanded));
@@ -161,7 +183,7 @@ public sealed class LibraryDatabase
 
     /// <summary>
     /// If folder is nested under an existing root, register a shortcut, NOT a second
-    /// index source. A new ancestor of an existing root is refused to avoid duplicate scans.
+    /// index source. A new ancestor consolidates its old roots as shortcuts atomically.
     /// Does not touch the source filesystem or scan anything.
     /// </summary>
     public async Task<MediaLocation> RegisterLocationAsync(string folderPath,
@@ -187,12 +209,50 @@ public sealed class LibraryDatabase
             return new MediaLocation(source.Id, folder, true, created);
         }
 
-        if (sources.Any(s => IsSameOrDescendant(s.Root, folder)))
-            throw new InvalidOperationException(
-                "This folder contains an already indexed source. Remove or consolidate the existing source first; duplicate scanning is blocked.");
+        var nested = sources.Where(s => IsSameOrDescendant(s.Root, folder)).ToArray();
+        if (nested.Length == 0)
+        {
+            var added = await AddSourceAsync(folder, ct);
+            return new MediaLocation(added.Id, folder, false, true);
+        }
 
-        var added = await AddSourceAsync(folder, ct);
-        return new MediaLocation(added.Id, folder, false, true);
+        // Expanding a source (e.g. D:\\Photos -> D:\\) must not duplicate
+        // media or lose rating/favorite state. All moves are one transaction.
+        await using var mergeConnection = await OpenAsync(ct);
+        await using var transaction = await mergeConnection.BeginTransactionAsync(ct);
+        using var merge = mergeConnection.CreateCommand();
+        merge.Transaction = (SqliteTransaction)transaction;
+        merge.CommandText = "INSERT INTO sources(root) VALUES($root);";
+        merge.Parameters.AddWithValue("$root", folder);
+        await merge.ExecuteNonQueryAsync(ct);
+        merge.CommandText = "SELECT last_insert_rowid();";
+        var rootId = Convert.ToInt64(await merge.ExecuteScalarAsync(ct));
+        merge.Parameters.Clear();
+        merge.Parameters.AddWithValue("$new", rootId);
+        var oldId = merge.Parameters.Add("$old", SqliteType.Integer);
+        var oldPath = merge.Parameters.Add("$path", SqliteType.Text);
+        var oldKey = merge.Parameters.Add("$oldKey", SqliteType.Text);
+        var newKey = merge.Parameters.Add("$newKey", SqliteType.Text);
+        foreach (var old in nested)
+        {
+            ct.ThrowIfCancellationRequested();
+            oldId.Value = old.Id;
+            oldPath.Value = old.Root;
+            oldKey.Value = "source:" + old.Id;
+            newKey.Value = "folder:" + old.Root.ToUpperInvariant();
+            merge.CommandText = """
+                UPDATE media SET source_id=$new WHERE source_id=$old;
+                UPDATE shortcuts SET source_id=$new WHERE source_id=$old;
+                INSERT INTO shortcuts(source_id,folder_path) VALUES($new,$path)
+                    ON CONFLICT(folder_path) DO UPDATE SET source_id=excluded.source_id;
+                INSERT OR IGNORE INTO view_preferences(view_key,sort_key,layout_key)
+                    SELECT $newKey,sort_key,layout_key FROM view_preferences WHERE view_key=$oldKey;
+                DELETE FROM sources WHERE id=$old;
+                """;
+            await merge.ExecuteNonQueryAsync(ct);
+        }
+        await transaction.CommitAsync(ct);
+        return new MediaLocation(rootId, folder, false, true);
     }
 
     public async Task<IReadOnlyList<MediaLocation>> ListShortcutsAsync(CancellationToken ct = default)

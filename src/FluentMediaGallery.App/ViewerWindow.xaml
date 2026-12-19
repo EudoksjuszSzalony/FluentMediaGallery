@@ -73,8 +73,59 @@
                 <Image x:Name="FullImage" Stretch="Fill"
                        HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </ScrollViewer>
-            <Grid Grid.Column="0" x:Name="VideoHost" Background="Black"
-                  Visibility="Collapsed"/>
+            <Grid Grid.Column="0" x:Name="VideoHost" Background="Black" Visibility="Collapsed">
+                <Grid x:Name="VideoRenderHost" IsHitTestVisible="False"/>
+                <Grid x:Name="VideoSurfaceHitTarget" Background="Transparent"
+                      PointerPressed="VideoSurface_PointerPressed"/>
+                <Button x:Name="VideoCenterButton" Content="▶" Click="VideoPlayPause_Click"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Width="64" Height="64" MinWidth="0" MinHeight="0" Padding="0"
+                        CornerRadius="32" Background="#660B0D11" BorderBrush="#C0000000"
+                        BorderThickness="2" Foreground="White" FontSize="26"
+                        ToolTipService.ToolTip="Odtwórz / wstrzymaj"
+                        AutomationProperties.Name="Odtwórz lub wstrzymaj film"/>
+                <Border x:Name="VideoBar" VerticalAlignment="Bottom" Margin="12,0,12,10"
+                        Background="#66101419" BorderBrush="#C0000000" BorderThickness="1.5"
+                        CornerRadius="9" Padding="6,1" Height="42">
+                    <Grid ColumnSpacing="5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="62"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="VideoPlayButton" Grid.Column="0" Content="▶" Click="VideoPlayPause_Click"
+                                Width="32" Height="30" MinWidth="0" MinHeight="0" Padding="0"
+                                Background="Transparent" BorderThickness="0" Foreground="White"
+                                ToolTipService.ToolTip="Odtwórz / wstrzymaj" AutomationProperties.Name="Odtwórz lub wstrzymaj"/>
+                        <TextBlock x:Name="VideoPositionText" Grid.Column="1" Text="0:00" FontSize="11"
+                                   Foreground="White" VerticalAlignment="Center"/>
+                        <Slider x:Name="VideoSeekSlider" Grid.Column="2" Minimum="0" Maximum="1000"
+                                StepFrequency="1" IsEnabled="False" VerticalAlignment="Center"
+                                Height="28" MinHeight="0" MinWidth="0" ValueChanged="VideoSeek_ValueChanged"
+                                AutomationProperties.Name="Pozycja odtwarzania"/>
+                        <TextBlock x:Name="VideoDurationText" Grid.Column="3" Text="0:00" FontSize="11"
+                                   Foreground="White" VerticalAlignment="Center"/>
+                        <Button x:Name="VideoMuteButton" Grid.Column="4" Click="VideoMute_Click"
+                                Width="30" Height="30" MinWidth="0" MinHeight="0" Padding="0"
+                                Background="Transparent" BorderThickness="0" Foreground="White"
+                                ToolTipService.ToolTip="Wycisz / włącz dźwięk" AutomationProperties.Name="Wycisz lub włącz dźwięk">
+                            <FontIcon x:Name="VideoVolumeIcon" Glyph="&#xE767;" FontSize="16"/>
+                        </Button>
+                        <Slider x:Name="VideoVolumeSlider" Grid.Column="5" Minimum="0" Maximum="100" Value="100"
+                                StepFrequency="1" VerticalAlignment="Center" Height="28" MinHeight="0" MinWidth="0"
+                                ValueChanged="VideoVolume_ValueChanged" AutomationProperties.Name="Głośność"/>
+                        <ToggleButton x:Name="VideoLoopButton" Grid.Column="6" Click="VideoLoop_Click"
+                                      Width="32" Height="30" MinWidth="0" MinHeight="0" Padding="0"
+                                      ToolTipService.ToolTip="Odtwarzaj w pętli" AutomationProperties.Name="Odtwarzanie w pętli">
+                            <FontIcon Glyph="&#xE8EE;" FontSize="16"/>
+                        </ToggleButton>
+                    </Grid>
+                </Border>
+            </Grid>
             <ProgressRing Grid.Column="0" IsHitTestVisible="False" x:Name="LoadingIndicator" Width="52" Height="52"
                           IsActive="False" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             <TextBlock Grid.Column="0" x:Name="ImageMessage" IsHitTestVisible="False" Foreground="White" FontSize="13"
@@ -119,11 +170,17 @@
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14"
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="9"
                         VerticalAlignment="Center" Margin="3,0,9,0">
+                <Button x:Name="BottomFilmstripButton" Click="FilmstripToggle_Click"
+                        Width="30" Height="28" MinWidth="0" MinHeight="0" Padding="0"
+                        ToolTipService.ToolTip="Pokaż/ukryj pasek miniaturek (F)"
+                        AutomationProperties.Name="Pokaż lub ukryj pasek miniaturek">
+                    <FontIcon x:Name="BottomFilmstripIcon" Glyph="&#xE70D;" FontSize="16"/>
+                </Button>
                 <TextBlock x:Name="Status" Text="— px · JPG"
                            FontSize="13" Foreground="#E8EDF2"
-                           FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                           FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                 <TextBlock x:Name="FileSizeLabel" Text="" FontSize="12"
                            Foreground="#9FA9B6" VerticalAlignment="Center"/>
             </StackPanel>

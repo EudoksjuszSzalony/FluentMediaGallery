@@ -13,6 +13,20 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
         }
 
         var generation = DateTime.UtcNow.Ticks;
+        var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FluentMediaGallery");
+        var volumeRoot = Path.GetPathRoot(source.Root);
+        bool IsExcludedDirectory(string path)
+        {
+            // Generated thumbnails must never become media in their own catalogue.
+            if (path.Equals(appData, StringComparison.OrdinalIgnoreCase)) return true;
+            if (volumeRoot is null || !string.Equals(
+                Path.GetDirectoryName(path)?.TrimEnd(Path.DirectorySeparatorChar),
+                volumeRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) return false;
+            var name = Path.GetFileName(path);
+            return name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase);
+        }
         var queue = new Stack<string>();
         queue.Push(source.Root);
         var batch = new List<MediaFile>(512);
@@ -31,6 +45,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
                     ct.ThrowIfCancellationRequested();
                     try
                     {
+                        if (IsExcludedDirectory(item)) continue;
                         var attrs = File.GetAttributes(item);
                         if ((attrs & FileAttributes.ReparsePoint) != 0) continue; // avoid symlink loops
                         if ((attrs & FileAttributes.Directory) != 0)

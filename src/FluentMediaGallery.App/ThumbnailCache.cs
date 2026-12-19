@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using FluentMediaGallery.Core;
+using Windows.Graphics.Imaging;
+using Windows.Storage;
 
 namespace FluentMediaGallery.App;
 
@@ -28,7 +30,7 @@ public sealed class ShellThumbnailCache
     {
         var cacheKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             item.FullPath.ToUpperInvariant() + "|" + item.Size + "|" + item.LastWriteUtcTicks +
-            "|" + ImageEdge)));
+            "|" + ImageEdge + (item.Kind == MediaKind.Photo ? "|full-oriented-v2" : ""))));
         var subfolder = Path.Combine(CacheRoot, cacheKey[..2]);
         var destination = Path.Combine(subfolder, cacheKey + ".png");
 
@@ -40,14 +42,76 @@ public sealed class ShellThumbnailCache
             if (File.Exists(destination)) return destination;
             // WaitAsync can complete synchronously on the UI thread.
             // Even File.Exists on a disconnected UNC path can block for seconds.
-            var result = await Task.Run(() => File.Exists(item.FullPath)
-                ? ExtractAndSave(item.FullPath, subfolder, destination) : null, ct)
+            var result = await Task.Run(async () =>
+            {
+                if (!File.Exists(item.FullPath)) return null;
+                if (item.Kind == MediaKind.Photo)
+                {
+                    var full = await ExtractFullPhotoAsync(item.FullPath, subfolder, destination, ct);
+                    if (full is not null) return full;
+                }
+                ct.ThrowIfCancellationRequested();
+                return ExtractAndSave(item.FullPath, subfolder, destination);
+            }, ct)
                 .ConfigureAwait(false);
             if (result is not null && Interlocked.Increment(ref _created) % 128 == 0)
                 _ = Task.Run(TrimCacheBestEffort);
             return result;
         }
         finally { _workers.Release(); }
+    }
+
+    private static async Task<string?> ExtractFullPhotoAsync(string mediaPath, string directory,
+        string destination, CancellationToken ct)
+    {
+        string? temporaryFile = null;
+        try
+        {
+            var file = await StorageFile.GetFileFromPathAsync(mediaPath);
+            using var input = await file.OpenReadAsync();
+            var decoder = await BitmapDecoder.CreateAsync(input);
+            if (decoder.PixelWidth == 0 || decoder.PixelHeight == 0) return null;
+            var scale = Math.Min(1d, ImageEdge / (double)Math.Max(decoder.PixelWidth, decoder.PixelHeight));
+            var transform = new BitmapTransform
+            {
+                ScaledWidth = (uint)Math.Max(1, Math.Round(decoder.PixelWidth * scale)),
+                ScaledHeight = (uint)Math.Max(1, Math.Round(decoder.PixelHeight * scale))
+            };
+            ct.ThrowIfCancellationRequested();
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8,
+                BitmapAlphaMode.Premultiplied, transform, ExifOrientationMode.RespectExifOrientation,
+                ColorManagementMode.ColorManageToSRgb);
+            ct.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(directory);
+            var folder = await StorageFolder.GetFolderFromPathAsync(directory);
+            var temp = await folder.CreateFileAsync(Guid.NewGuid().ToString("N") + ".tmp",
+                CreationCollisionOption.FailIfExists);
+            temporaryFile = temp.Path;
+            using (var output = await temp.OpenAsync(FileAccessMode.ReadWrite))
+            {
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+                encoder.SetSoftwareBitmap(bitmap);
+                await encoder.FlushAsync();
+            }
+            ct.ThrowIfCancellationRequested();
+            try { File.Move(temporaryFile, destination); }
+            catch (IOException) when (File.Exists(destination)) { }
+            return destination;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            // Fall back to the Windows Shell for formats unsupported by WIC.
+            return null;
+        }
+        finally
+        {
+            if (temporaryFile is not null)
+            {
+                try { File.Delete(temporaryFile); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private static string? ExtractAndSave(string mediaPath, string directory, string destination)

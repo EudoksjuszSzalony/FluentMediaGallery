@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
-using System.Drawing;
+using Windows.Graphics.Imaging;
+using Windows.Storage;
 using FluentMediaGallery.Core;
 
 namespace FluentMediaGallery.App;
@@ -57,10 +58,10 @@ public static class RiverLayout
         var result = new List<RiverRow>();
         var measured = new List<MediaDimension>();
         if (items.Count == 0) return new RiverBuildResult(result, measured);
-        var width = Math.Max(320, viewportWidth - 16);
+        var width = Math.Max(1, viewportWidth - 16);
         var ratios = new double[items.Count];
         for (var i = 0; i < ratios.Length; i++)
-            ratios[i] = GetRatio(items[i].Entry, measured, probeMissing: false);
+            ratios[i] = GetRatio(items[i].Entry);
 
         for (var offset = 0; offset < items.Count;)
         {
@@ -78,10 +79,10 @@ public static class RiverLayout
             if (selected is null)
             {
                 // Last, extremely portrait-oriented item: never discard it.
-                var height = TargetRowHeight;
+                var height = Math.Min(TargetRowHeight, width / ratios[offset]);
                 selected = new Band(1, height, 2,
                     new[] { new Placement(0, 0, 0,
-                        Math.Min(width, ratios[offset] * height), height) });
+                        ratios[offset] * height, height) });
             }
 
             var tiles = selected.Placements.Select(p =>
@@ -218,7 +219,7 @@ public static class RiverLayout
         return best;
     }
 
-    public static IReadOnlyList<MediaDimension> ProbeMissingDimensions(
+    public static async Task<IReadOnlyList<MediaDimension>> ProbeMissingDimensionsAsync(
         IReadOnlyList<MediaRow> items, CancellationToken ct)
     {
         var result = new List<MediaDimension>();
@@ -228,58 +229,42 @@ public static class RiverLayout
             var entry = row.Entry;
             if (entry.Kind != MediaKind.Photo || entry.PixelWidth > 0 && entry.PixelHeight > 0)
                 continue;
-            GetRatio(entry, result, probeMissing: true);
+            var key = entry.FullPath + ":" + entry.LastWriteUtcTicks + ":" + entry.Size;
+            if (Ratios.Count > 4096) Ratios.Clear();
+            if (!Ratios.TryGetValue(key, out var info))
+            {
+                try
+                {
+                    var file = await StorageFile.GetFileFromPathAsync(entry.FullPath);
+                    using var stream = await file.OpenReadAsync();
+                    var decoder = await BitmapDecoder.CreateAsync(stream);
+                    var width = (int)decoder.OrientedPixelWidth;
+                    var height = (int)decoder.OrientedPixelHeight;
+                    if (width > 0 && height > 0)
+                    {
+                        info = ((double)width / height, width, height);
+                        Ratios.TryAdd(key, info);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+                {
+                    // Unsupported codec or temporary NAS failure. Keep the
+                    // uncropped thumbnail and retry geometry on a future visit.
+                }
+            }
+            ct.ThrowIfCancellationRequested();
+            if (info.Width > 0 && info.Height > 0)
+                result.Add(new MediaDimension(entry.Id, entry.LastWriteUtcTicks,
+                    entry.Size, info.Width, info.Height));
         }
         return result;
     }
 
-    private static double GetRatio(MediaEntry entry, List<MediaDimension> dimensions,
-        bool probeMissing)
+    private static double GetRatio(MediaEntry entry)
     {
-        if (entry.Kind == MediaKind.Video) return 16d / 9;
         if (entry.PixelWidth > 0 && entry.PixelHeight > 0)
-            return Math.Clamp((double)entry.PixelWidth / entry.PixelHeight, 0.45, 4.0);
-
-        if (!probeMissing)
-        {
-            // Immediately lay out empty slots. File header probes can take
-            // seconds over SMB and must NEVER block scrolling or painting.
-            return 1.4d;
-        }
-        var key = entry.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                + ":" + entry.LastWriteUtcTicks + ":" + entry.Size;
-        if (Ratios.Count > 4096) Ratios.Clear();
-
-        if (!Ratios.TryGetValue(key, out var info))
-        {
-            try
-            {
-                // Image.FromFile header read runs on a worker thread. Never read
-                // the complete indexed library, just the visible SQLite window.
-                using var image = Image.FromFile(entry.FullPath);
-                if (image.Width > 0 && image.Height > 0)
-                {
-                    info = (Math.Clamp((double)image.Width / image.Height, 0.45, 4.0),
-                        image.Width, image.Height);
-                    Ratios.TryAdd(key, info);
-                }
-            }
-            catch (Exception ex) when (
-                ex is IOException or UnauthorizedAccessException or ArgumentException
-                    or OutOfMemoryException or NotSupportedException
-                    or System.Runtime.InteropServices.ExternalException)
-            {
-                // Temporary NAS disconnect / unsupported image codec:
-                // don't cache a failure so the next visit can retry.
-            }
-        }
-
-        if (info.Width > 0 && info.Height > 0)
-        {
-            dimensions.Add(new MediaDimension(entry.Id, entry.LastWriteUtcTicks,
-                entry.Size, info.Width, info.Height));
-            return info.Ratio;
-        }
-        return 1d;
+            return (double)entry.PixelWidth / entry.PixelHeight;
+        // A provisional slot never crops the actual image (Stretch=Uniform).
+        return entry.Kind == MediaKind.Video ? 16d / 9 : 1.4d;
     }
 }

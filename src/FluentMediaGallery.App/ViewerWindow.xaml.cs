@@ -74,6 +74,14 @@ public sealed partial class ViewerWindow : Window
     private TypedEventHandler<MediaPlayer, object>? _videoOpenedHandler;
     private TypedEventHandler<MediaPlayer, MediaPlayerFailedEventArgs>? _videoFailedHandler;
     private string _videoFormat = "";
+    private DispatcherQueueTimer? _videoUiTimer;
+    private bool _videoControlsVisible;
+    private bool _videoControlsReady;
+    private bool _updatingVideoControls;
+    private bool _loopVideo;
+    private uint? _videoSeekPointerId;
+    private int _videoSeekVersion;
+    private double _videoDurationSeconds;
     private Pointer? _panPointer;
     private Point _panLastPoint;
     private double _panTargetX;
@@ -95,6 +103,17 @@ public sealed partial class ViewerWindow : Window
         _context = context;
         _onFavoriteChanged = onFavoriteChanged;
         _dispatcher = DispatcherQueue.GetForCurrentThread();
+        _videoUiTimer = _dispatcher.CreateTimer();
+        _videoUiTimer.Interval = TimeSpan.FromMilliseconds(200);
+        _videoUiTimer.Tick += (_, _) => RefreshVideoControls();
+        VideoSeekSlider.AddHandler(UIElement.PointerPressedEvent,
+            new PointerEventHandler(VideoSeek_Pressed), true);
+        VideoSeekSlider.AddHandler(UIElement.PointerReleasedEvent,
+            new PointerEventHandler(VideoSeek_Released), true);
+        VideoSeekSlider.AddHandler(UIElement.PointerCaptureLostEvent,
+            new PointerEventHandler(VideoSeek_Released), true);
+        VideoSeekSlider.AddHandler(UIElement.PointerCanceledEvent,
+            new PointerEventHandler(VideoSeek_Canceled), true);
         Filmstrip.ItemsSource = _currentPage;
 
         ViewerRoot.AddHandler(UIElement.KeyDownEvent,
@@ -163,7 +182,7 @@ public sealed partial class ViewerWindow : Window
             if (_total > 0) await ShowCurrentAsync(expectedMediaId);
             else ImageMessage.Text = "Brak plików w wybranym widoku.";
             if (!_ready) return;
-            if (_isVideo) _videoElement?.Focus(FocusState.Programmatic);
+            if (_isVideo) VideoPlayButton.Focus(FocusState.Programmatic);
             else PreviousButton.Focus(FocusState.Programmatic);
         }
         catch (Exception ex)
@@ -297,8 +316,8 @@ public sealed partial class ViewerWindow : Window
                 // Read original image dimensions without decoding all pixels or
                 // relying on the downscaled BitmapImage preview dimensions.
                 var decoder = await BitmapDecoder.CreateAsync(imageStream);
-                originalWidth = decoder.PixelWidth;
-                originalHeight = decoder.PixelHeight;
+                originalWidth = decoder.OrientedPixelWidth;
+                originalHeight = decoder.OrientedPixelHeight;
             }
             catch (Exception)
             {
@@ -353,12 +372,8 @@ public sealed partial class ViewerWindow : Window
             element.SetMediaPlayer(player);
             _videoPlayer = player;
             _videoElement = element;
-            element.TransportControls = new MediaTransportControls
-            {
-                IsSeekBarVisible = true
-            };
-            element.AreTransportControlsEnabled = true;
-            VideoHost.Children.Add(element);
+            element.AreTransportControlsEnabled = false;
+            VideoRenderHost.Children.Add(element);
         }
 
         var activePlayer = _videoPlayer!;
@@ -373,10 +388,27 @@ public sealed partial class ViewerWindow : Window
         _videoFailedHandler = (sender, args) => Video_MediaFailed(sender, args, version);
         activePlayer.MediaOpened += _videoOpenedHandler;
         activePlayer.MediaFailed += _videoFailedHandler;
+        _videoControlsReady = false;
+        _videoDurationSeconds = 0;
+        _videoSeekPointerId = null;
+        _updatingVideoControls = true;
+        try
+        {
+            VideoSeekSlider.Value = 0;
+            VideoSeekSlider.IsEnabled = false;
+            VideoPositionText.Text = VideoDurationText.Text = "0:00";
+            VideoPlayButton.Content = VideoCenterButton.Content = "▶";
+            VideoVolumeSlider.Value = activePlayer.Volume * 100;
+            VideoLoopButton.IsChecked = _loopVideo;
+            activePlayer.IsLoopingEnabled = _loopVideo;
+        }
+        finally { _updatingVideoControls = false; }
+        SetVideoControlsVisible(true);
         activeElement.AutoPlay = true;
         activeElement.Source = source;
         Status.Text = format + " · film";
-        activeElement.Focus(FocusState.Programmatic);
+        VideoPlayButton.Focus(FocusState.Programmatic);
+        _videoUiTimer?.Start();
     }
 
     private bool IsCurrentVideo(MediaPlayer sender, int version) =>
@@ -401,6 +433,8 @@ public sealed partial class ViewerWindow : Window
                 : "Wymiary: niedostępne";
             if (duration > TimeSpan.Zero)
                 DetailsDimensionsText.Text += $" · {duration:c}";
+            _videoControlsReady = true;
+            RefreshVideoControls();
         });
     }
 
@@ -410,6 +444,10 @@ public sealed partial class ViewerWindow : Window
         _dispatcher.TryEnqueue(() =>
         {
             if (!IsCurrentVideo(sender, version)) return;
+            _videoControlsReady = false;
+            _videoUiTimer?.Stop();
+            VideoSeekSlider.IsEnabled = false;
+            SetVideoControlsVisible(false);
             // Do not tear down the media pipeline from its failure callback.
             // Navigation/close will clear the source on the UI thread.
             LoadingIndicator.IsActive = false;
@@ -422,6 +460,10 @@ public sealed partial class ViewerWindow : Window
     private void StopVideo()
     {
         // Idempotent: navigation and ShowCurrentAsync can both call this.
+        _videoUiTimer?.Stop();
+        _videoControlsReady = false;
+        _videoSeekPointerId = null;
+        if (_ready) SetVideoControlsVisible(false);
         if (_videoSource is null) return;
         ++_videoVersion;
         _videoSource = null;
@@ -478,6 +520,135 @@ public sealed partial class ViewerWindow : Window
             Debug.WriteLine("Video cleanup: " + ex.Message);
             return false;
         }
+    }
+
+    private void SetVideoControlsVisible(bool visible)
+    {
+        _videoControlsVisible = visible;
+        VideoBar.Visibility = VideoCenterButton.Visibility =
+            visible ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void VideoSurface_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_ready || _videoSource is null || e.Pointer.PointerDeviceType != PointerDeviceType.Mouse ||
+            !e.GetCurrentPoint(VideoSurfaceHitTarget).Properties.IsLeftButtonPressed) return;
+        SetVideoControlsVisible(!_videoControlsVisible);
+        if (!_videoControlsVisible) PreviousButton.Focus(FocusState.Programmatic);
+        e.Handled = true;
+    }
+
+    private static string VideoTime(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds < 0 || seconds >= TimeSpan.MaxValue.TotalSeconds)
+            return "0:00";
+        var time = TimeSpan.FromSeconds(seconds);
+        return time.TotalHours >= 1
+            ? $"{(long)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}"
+            : $"{time.Minutes}:{time.Seconds:00}";
+    }
+
+    private void RefreshVideoControls()
+    {
+        var player = _videoPlayer;
+        if (!_ready || !_isVideo || _videoSource is null || player is null || !_videoControlsReady) return;
+        try
+        {
+            var session = player.PlaybackSession;
+            _videoDurationSeconds = Math.Max(0, session.NaturalDuration.TotalSeconds);
+            var position = Math.Clamp(session.Position.TotalSeconds, 0, _videoDurationSeconds);
+            var playing = session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering;
+            _updatingVideoControls = true;
+            VideoPlayButton.Content = VideoCenterButton.Content = playing ? "Ⅱ" : "▶";
+            VideoDurationText.Text = VideoTime(_videoDurationSeconds);
+            VideoSeekSlider.IsEnabled = session.CanSeek && _videoDurationSeconds > 0;
+            if (!_videoSeekPointerId.HasValue)
+            {
+                VideoPositionText.Text = VideoTime(position);
+                VideoSeekSlider.Value = _videoDurationSeconds > 0 ? position / _videoDurationSeconds * 1000 : 0;
+            }
+            VideoVolumeSlider.Value = player.Volume * 100;
+            VideoVolumeIcon.Glyph = player.IsMuted || player.Volume == 0 ? "\uE74F" : "\uE767";
+            VideoLoopButton.IsChecked = _loopVideo;
+        }
+        catch (Exception ex) { Debug.WriteLine("Video controls: " + ex.Message); }
+        finally { _updatingVideoControls = false; }
+    }
+
+    private void VideoPlayPause_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_videoControlsReady || _videoSource is null || _videoPlayer is not { } player) return;
+        TryReleaseVideo(() =>
+        {
+            if (player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering)
+                player.Pause();
+            else player.Play();
+        });
+        RefreshVideoControls();
+    }
+
+    private void VideoMute_Click(object sender, RoutedEventArgs e)
+    {
+        if (_videoSource is null || _videoPlayer is not { } player) return;
+        TryReleaseVideo(() => player.IsMuted = !player.IsMuted);
+        RefreshVideoControls();
+    }
+
+    private void VideoVolume_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_updatingVideoControls || _videoSource is null || _videoPlayer is not { } player) return;
+        TryReleaseVideo(() =>
+        {
+            player.Volume = Math.Clamp(e.NewValue / 100, 0, 1);
+            if (player.Volume > 0) player.IsMuted = false;
+        });
+    }
+
+    private void VideoLoop_Click(object sender, RoutedEventArgs e)
+    {
+        if (_updatingVideoControls) return;
+        _loopVideo = VideoLoopButton.IsChecked == true;
+        if (_videoPlayer is { } player && _videoSource is not null)
+            TryReleaseVideo(() => player.IsLoopingEnabled = _loopVideo);
+    }
+
+    private void VideoSeek_Pressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_videoControlsReady || !VideoSeekSlider.IsEnabled) return;
+        _videoSeekPointerId = e.Pointer.PointerId;
+        _videoSeekVersion = _videoVersion;
+    }
+
+    private void VideoSeek_Released(object sender, PointerRoutedEventArgs e)
+    {
+        if (_videoSeekPointerId != e.Pointer.PointerId) return;
+        _videoSeekPointerId = null;
+        if (_videoSeekVersion == _videoVersion) SeekVideo(VideoSeekSlider.Value);
+    }
+
+    private void VideoSeek_Canceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (_videoSeekPointerId != e.Pointer.PointerId) return;
+        _videoSeekPointerId = null;
+        RefreshVideoControls();
+    }
+
+    private void VideoSeek_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_updatingVideoControls || !_videoControlsReady || _videoSource is null) return;
+        VideoPositionText.Text = VideoTime(e.NewValue / 1000 * _videoDurationSeconds);
+        if (!_videoSeekPointerId.HasValue) SeekVideo(e.NewValue);
+    }
+
+    private void SeekVideo(double value)
+    {
+        if (!_videoControlsReady || _videoSource is null || _videoPlayer is not { } player ||
+            _videoDurationSeconds <= 0) return;
+        TryReleaseVideo(() =>
+        {
+            if (player.PlaybackSession.CanSeek)
+                player.PlaybackSession.Position = TimeSpan.FromSeconds(Math.Clamp(value, 0, 1000) / 1000 * _videoDurationSeconds);
+        });
     }
 
     private void PhotoPan_Pressed(object sender, PointerRoutedEventArgs e)
@@ -831,6 +1002,7 @@ public sealed partial class ViewerWindow : Window
                 });
         }
         FilmstripButton.Content = showing ? "Pasek ✓ (F)" : "Pasek (F)";
+        BottomFilmstripIcon.Glyph = showing ? "\uE70D" : "\uE70E";
     }
 
     private void DetailsToggle_Click(object sender, RoutedEventArgs e)
@@ -970,10 +1142,10 @@ public sealed partial class ViewerWindow : Window
     private void Viewer_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (!_ready) return;
-        // Let native transport controls consume their own keyboard input.
+        // Sliders retain arrow-key control; other arrow keys navigate media.
         if (_isVideo && e.Key != VirtualKey.Escape &&
             (e.Handled || ((e.Key is VirtualKey.Left or VirtualKey.Right) &&
-                IsInsideVideo(e.OriginalSource as DependencyObject)))) return;
+                IsInsideVideoSlider(e.OriginalSource as DependencyObject)))) return;
         switch (e.Key)
         {
             case VirtualKey.Escape:
@@ -1020,11 +1192,11 @@ public sealed partial class ViewerWindow : Window
         }
     }
 
-    private bool IsInsideVideo(DependencyObject? element)
+    private bool IsInsideVideoSlider(DependencyObject? element)
     {
         while (element is UIElement)
         {
-            if (ReferenceEquals(element, VideoHost)) return true;
+            if (ReferenceEquals(element, VideoSeekSlider) || ReferenceEquals(element, VideoVolumeSlider)) return true;
             element = VisualTreeHelper.GetParent(element);
         }
         return false;

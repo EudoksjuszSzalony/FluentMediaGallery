@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
     private bool _isReady;
     private bool _metadataWriteConfirmed;
     private bool _favoriteBusy;
+    private bool _registeringLocation;
     private bool _loadingPage;
     private int _folderTreeVersion;
     private GalleryViewContext? _appliedContext;
@@ -246,8 +247,8 @@ public sealed partial class MainWindow : Window
         if (_layoutKey != "river") return;
         var version = ++_riverGeneration;
         var sample = _rows.ToArray();
-        var width = RiverItems.ActualWidth > 300 ? RiverItems.ActualWidth
-            : MediaItems.ActualWidth > 300 ? MediaItems.ActualWidth : 1050;
+        var width = RiverItems.ActualWidth > 1 ? RiverItems.ActualWidth
+            : MediaItems.ActualWidth > 1 ? MediaItems.ActualWidth : 1050;
         // One range caption for the current filtered gallery, not a new row
         // for each month (which created isolated oversized logo tiles).
         var rangeLabel = _timelineMinTicks > 0 && _timelineMaxTicks >= _timelineMinTicks
@@ -304,6 +305,7 @@ public sealed partial class MainWindow : Window
         _dimensionProbeCancellation = new CancellationTokenSource();
         var token = _dimensionProbeCancellation.Token;
         var generation = _queryVersion;
+        if (_layoutKey != "river") return;
         var visible = _rows.Where(row => row.Entry.Kind == MediaKind.Photo &&
             (row.Entry.PixelWidth <= 0 || row.Entry.PixelHeight <= 0)).ToArray();
         if (visible.Length == 0) return;
@@ -315,31 +317,49 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                var found = await Task.Run(() =>
-                    RiverLayout.ProbeMissingDimensions(visible, token), token);
-                token.ThrowIfCancellationRequested();
-                if (found.Count == 0 || generation != _queryVersion) return;
-                await _database.CacheImageDimensionsAsync(found, token);
-                token.ThrowIfCancellationRequested();
-                if (generation != _queryVersion) return;
-
-                var measured = found.ToDictionary(d => d.Id);
-                foreach (var row in _rows)
+                foreach (var chunk in visible.Chunk(24))
                 {
-                    if (!measured.TryGetValue(row.Entry.Id, out var d) ||
-                        row.Entry.LastWriteUtcTicks != d.ModifiedUtcTicks ||
-                        row.Entry.Size != d.Size) continue;
-                    row.UpdateEntry(row.Entry with
+                    var found = await Task.Run(() =>
+                        RiverLayout.ProbeMissingDimensionsAsync(chunk, token), token);
+                    token.ThrowIfCancellationRequested();
+                    if (generation != _queryVersion) return;
+                    if (found.Count == 0) continue;
+                    await _database.CacheImageDimensionsAsync(found, token);
+                    token.ThrowIfCancellationRequested();
+                    if (generation != _queryVersion) return;
+
+                    var measured = found.ToDictionary(d => d.Id);
+                    foreach (var row in _rows)
                     {
-                        PixelWidth = d.Width, PixelHeight = d.Height
-                    });
+                        if (!measured.TryGetValue(row.Entry.Id, out var d) ||
+                            row.Entry.LastWriteUtcTicks != d.ModifiedUtcTicks ||
+                            row.Entry.Size != d.Size) continue;
+                        row.UpdateEntry(row.Entry with
+                        {
+                            PixelWidth = d.Width, PixelHeight = d.Height
+                        });
+                    }
+                    // Reflow after the background header probe, preserving the
+                    // current media anchor even far below the first row.
+                    var viewer = CurrentGalleryScroll();
+                    if (_layoutKey == "river" && !_loadingMore && !_loadingPage && !_timelineDragging)
+                    {
+                        var oldOffset = viewer?.VerticalOffset ?? 0;
+                        var anchor = CaptureScrollAnchor(oldOffset);
+                        _suppressScrollPaging = true;
+                        try
+                        {
+                            await RebuildRiverAsync();
+                            if (generation == _queryVersion)
+                                RestoreGalleryScroll(ResolveScrollAnchor(anchor) ?? oldOffset, generation);
+                        }
+                        catch
+                        {
+                            if (generation == _queryVersion) _suppressScrollPaging = false;
+                            throw;
+                        }
+                    }
                 }
-                // Correct geometries are stored immediately, but never move
-                // bands underneath someone actively scrolling through them.
-                var viewer = CurrentGalleryScroll();
-                if (_layoutKey == "river" && !_loadingMore && !_timelineDragging &&
-                    (viewer is null || viewer.VerticalOffset < 8))
-                    await RebuildRiverAsync();
             }
             catch (OperationCanceledException) { /* User moved to another page. */ }
             catch (Exception ex)
@@ -555,7 +575,7 @@ public sealed partial class MainWindow : Window
             var width = wrap?.ItemWidth > 0 ? wrap.ItemWidth : 184d;
             var columns = Math.Max(1, (int)Math.Floor(
                 Math.Max(width, MediaItems.ActualWidth - 16) / width));
-            var height = wrap?.ItemHeight > 0 ? wrap.ItemHeight : 202d;
+            var height = wrap?.ItemHeight > 0 ? wrap.ItemHeight : 184d;
             return Math.Min(_rows.Count - 1,
                 (int)(pixels / height) * columns);
         }
@@ -684,7 +704,7 @@ public sealed partial class MainWindow : Window
     {
         var grid = MediaItems.ItemsPanelRoot as ItemsWrapGrid;
         var width = grid?.ItemWidth > 0 ? grid.ItemWidth : 184d;
-        var height = grid?.ItemHeight > 0 ? grid.ItemHeight : 202d;
+        var height = grid?.ItemHeight > 0 ? grid.ItemHeight : 184d;
         var columns = Math.Max(1, (int)Math.Floor(
             Math.Max(width, MediaItems.ActualWidth - 16) / width));
         return (height, columns);
@@ -892,6 +912,7 @@ public sealed partial class MainWindow : Window
         var available = Math.Max(180, width - 16);
         var count = Math.Max(1, (int)Math.Floor(available / 186));
         grid.ItemWidth = Math.Floor(available / count);
+        grid.ItemHeight = grid.ItemWidth;
     }
     private void RiverItems_Loaded(object sender, RoutedEventArgs e)
     {
@@ -1012,6 +1033,7 @@ public sealed partial class MainWindow : Window
         {
             await _database.SetViewPreferenceAsync(CurrentViewKey(), _sortKey, _layoutKey);
             await RebuildRiverAsync();
+            ScheduleDimensionProbe();
         }
         catch (Exception ex)
         {
@@ -1129,7 +1151,23 @@ public sealed partial class MainWindow : Window
 
     private async Task RegisterLocationAsync(string path)
     {
-        var registered = await _database.RegisterLocationAsync(path);
+        if (!_isReady || _activeOperation is not null || _registeringLocation) return;
+        // Expanding a root can replace old source IDs with shortcuts; do not
+        // invalidate the captured source context of an open viewer.
+        if (_openViewers.Count > 0)
+        {
+            OperationStatus.Text = "Zamknij okna podglądu przed zmianą lokalizacji.";
+            return;
+        }
+        _registeringLocation = true;
+        try { await RegisterLocationCoreAsync(path); }
+        finally { _registeringLocation = false; }
+    }
+
+    private async Task RegisterLocationCoreAsync(string path)
+    {
+        var registered = await Task.Run(() => _database.RegisterLocationAsync(path));
+        if (!_isReady) return;
         _selectedSourceId = registered.SourceId;
         _selectedFolderPath = registered.IsShortcut ? registered.FolderPath : null;
         _currentPage = 0;
@@ -1140,7 +1178,7 @@ public sealed partial class MainWindow : Window
         OperationStatus.Text = registered.IsShortcut
             ? "Dodano skrót podfolderu bez ponownego indeksowania. Rozwiń źródło po lewej stronie."
             : registered.IsNew
-                ? "Folder dodany. Uruchom indeksowanie wybranego źródła."
+                ? "Lokalizacja dodana. Uruchom indeksowanie wybranego źródła."
                 : "Ten folder jest już w bibliotece.";
     }
 
@@ -1173,6 +1211,36 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             OperationStatus.Text = "Nie udało się wybrać folderu: " + ex.Message;
+        }
+    }
+
+    private async void AddDrive_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isReady || _activeOperation is not null || _registeringLocation) return;
+        try
+        {
+            var drives = await Task.Run(() => DriveInfo.GetDrives()
+                .Where(d => d.DriveType is DriveType.Fixed or DriveType.Removable or DriveType.Network)
+                .Select(d => d.Name).OrderBy(n => n).ToArray());
+            if (!_isReady || _activeOperation is not null) return;
+            var menu = new MenuFlyout();
+            foreach (var root in drives)
+            {
+                var item = new MenuFlyoutItem { Text = root };
+                item.Click += async (_, _) =>
+                {
+                    try { await RegisterLocationAsync(root); }
+                    catch (Exception ex) { if (_isReady) OperationStatus.Text = "Błąd dodawania dysku: " + ex.Message; }
+                };
+                menu.Items.Add(item);
+            }
+            if (drives.Length == 0)
+                menu.Items.Add(new MenuFlyoutItem { Text = "Brak dostępnych dysków", IsEnabled = false });
+            menu.ShowAt(AddDriveButton);
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd odczytu dysków: " + ex.Message;
         }
     }
 
@@ -1284,7 +1352,7 @@ public sealed partial class MainWindow : Window
 
     private async Task OpenMediaAsync(MediaRow row)
     {
-        if (!_isReady || _loadingPage || _appliedContext is not { } context) return;
+        if (!_isReady || _registeringLocation || _loadingPage || _appliedContext is not { } context) return;
         int index = _rows.IndexOf(row);
         if (index < 0) return;
         // Capture the actual loaded filter and absolute offset before any await.
@@ -1301,7 +1369,7 @@ public sealed partial class MainWindow : Window
             FavoriteButton.Content = media.IsFavorite ? "Usuń z ulubionych" : "Dodaj do ulubionych";
             FavoriteButton.IsEnabled = !_favoriteBusy;
             var state = await _database.GetFavoriteWriteStateAsync(media.Id);
-            if (!_isReady || _selectedMedia?.Id != media.Id) return;
+            if (!_isReady || _registeringLocation || _selectedMedia?.Id != media.Id) return;
             FavoriteStatus.Text = state.Pending
                 ? "Zapis do pliku oczekuje: " + (state.Error ?? "niezsynchronizowany") : "";
 
@@ -1384,7 +1452,7 @@ public sealed partial class MainWindow : Window
 
     private async void Scan_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isReady || _activeOperation is not null) return;
+        if (!_isReady || _activeOperation is not null || _registeringLocation) return;
         var source = _sources.FirstOrDefault(s => s.Source.Id == _selectedSourceId)?.Source;
         if (source is null)
         {
@@ -1413,13 +1481,13 @@ public sealed partial class MainWindow : Window
             await ReloadSourcesAsync();
             await LoadPageAsync();
 
-            // A complete scan is followed by read-only System.Rating import for THIS source.
-            // It runs in the background, in batches, and can be canceled at any time.
-            if (result.Completed)
+            // Even a partial whole-drive scan can discover many accessible media files.
+            // Import their ratings while preserving all unseen entries.
+            if (result.Online && (result.Completed || result.Discovered > 0))
             {
                 var imported = await ImportRatingsWithProgressAsync(source.Id, cts);
-                OperationStatus.Text = $"Zindeksowano {result.Discovered:N0} plików. " +
-                    RatingImportSummary(imported);
+                OperationStatus.Text = (result.Completed ? $"Zindeksowano {result.Discovered:N0} plików. " :
+                    $"Niepełny skan ({result.Errors} błędów); zachowano indeks. ") + RatingImportSummary(imported);
                 await LoadPageAsync();
             }
         }
@@ -1473,7 +1541,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RunRatingImportAsync(long? sourceId)
     {
-        if (!_isReady || _activeOperation is not null) return;
+        if (!_isReady || _activeOperation is not null || _registeringLocation) return;
         using var cts = new CancellationTokenSource();
         SetOperation(cts, true);
         OperationStatus.Text = "Wznawianie klasyfikacji z SQLite — bez zapisywania metadanych.";
@@ -1505,6 +1573,7 @@ public sealed partial class MainWindow : Window
         ScanButton.IsEnabled = !active;
         RatingButton.IsEnabled = !active;
         AddSourceButton.IsEnabled = !active;
+        AddDriveButton.IsEnabled = !active;
         BrowseSourceButton.IsEnabled = !active;
         CancelButton.IsEnabled = active;
         ScanProgress.IsIndeterminate = active;

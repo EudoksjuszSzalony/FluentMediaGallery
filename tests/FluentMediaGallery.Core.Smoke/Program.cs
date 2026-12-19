@@ -240,6 +240,42 @@ try
     Check(await database.CountMediaAsync() == 2, "returning offline source reconnects");
     Check((await database.GetPageAsync(0, 100, favoritesOnly: true)).Count == 1, "favorite survives offline and reconnect");
 
+    // Register the parent of existing sources without touching the filesystem.
+    var mergeDb = new LibraryDatabase(Path.Combine(temp, "MergeDb", "library.sqlite"));
+    await mergeDb.InitializeAsync();
+    var mergeRoot = Path.Combine(temp, "MergedMedia");
+    var oldA = await mergeDb.AddSourceAsync(Path.Combine(mergeRoot, "A"));
+    var oldB = await mergeDb.AddSourceAsync(Path.Combine(mergeRoot, "B"));
+    await mergeDb.RegisterLocationAsync(Path.Combine(oldA.Root, "Child"));
+    await mergeDb.SetViewPreferenceAsync("source:" + oldA.Id, "rating-desc", "river");
+    await mergeDb.UpsertBatchAsync(oldA.Id, 1, new[]
+    {
+        new MediaFile(Path.Combine(oldA.Root, "a.jpg"), "a.jpg", MediaKind.Photo, 100, 1000)
+    });
+    await mergeDb.UpsertBatchAsync(oldB.Id, 1, new[]
+    {
+        new MediaFile(Path.Combine(oldB.Root, "b.jpg"), "b.jpg", MediaKind.Photo, 100, 1000)
+    });
+    var beforeMerge = (await mergeDb.GetPageAsync(0, 100)).Single(m => m.Name == "a.jpg");
+    await mergeDb.SetFavoriteOverrideAsync(beforeMerge.Id, true);
+    await mergeDb.CompleteFavoriteFileWriteAsync(beforeMerge.Id, true, 99);
+    var merged = await mergeDb.RegisterLocationAsync(mergeRoot);
+    var mergedEntries = await mergeDb.GetPageAsync(0, 100, sourceId: merged.SourceId);
+    Check(mergedEntries.Count == 2 && (await mergeDb.ListSourcesAsync()).Count == 1,
+        "parent registration consolidates sources without duplicate media");
+    Check(mergedEntries.Any(m => m.Id == beforeMerge.Id && m.IsFavorite && m.FileRating == 99),
+        "consolidation retains media ID, favorite and exact rating");
+    Check((await mergeDb.ListShortcutsAsync()).Count == 3 &&
+        (await mergeDb.GetViewPreferenceAsync("folder:" + oldA.Root.ToUpperInvariant())).LayoutKey == "river",
+        "old roots, nested shortcut and saved layout survive consolidation");
+    if (OperatingSystem.IsWindows() && Path.GetPathRoot(temp) is { Length: 3 } volume)
+    {
+        var whole = await mergeDb.RegisterLocationAsync(volume[..2]);
+        Check(whole.FolderPath.Equals(volume, StringComparison.OrdinalIgnoreCase) &&
+            (await mergeDb.GetPageAsync(0, 100, sourceId: whole.SourceId)).Count == 2,
+            "bare Windows drive letter registers its root and preserves descendant media");
+    }
+
     // A separate read-only fixture for pagination; don't change the favorites
     // or filesystem scans above. SQLite can index media without opening files.
 

@@ -59,6 +59,8 @@ public sealed class MediaRow : INotifyPropertyChanged
     public string Name => Entry.Name;
     public string Description => Entry.Kind == MediaKind.Video ? "Film" : "Zdjęcie";
     public string TypeMark => Entry.Kind == MediaKind.Video ? "▶" : "▧";
+    public Microsoft.UI.Xaml.Visibility VideoMarkVisibility =>
+        Entry.Kind == MediaKind.Video ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     public string Heart => Entry.IsFavorite ? "♥" : "";
     public string SizeText => Entry.Size >= 1024 * 1024
         ? $"{Entry.Size / 1048576d:0.0} MB"
