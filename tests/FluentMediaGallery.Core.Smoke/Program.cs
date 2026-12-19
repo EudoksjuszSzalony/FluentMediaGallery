@@ -6,17 +6,26 @@ static void Check(bool condition, string reason)
     Console.WriteLine("PASS: " + reason);
 }
 
-Check(GalleryWindowPolicy.BatchSize == 100, "bounded gallery query batch remains 100");
-Check(GalleryWindowPolicy.MaxRetainedMedia == 400, "gallery keeps at most four media batches");
-Check(GalleryWindowPolicy.TrimExcess(400, 100) == 100,
+Check(GalleryWindowPolicy.BatchSize == 200, "gallery prefetch batch is 200");
+Check(GalleryWindowPolicy.MaxRetainedMedia == 800, "gallery keeps at most four media batches");
+Check(GalleryWindowPolicy.TrimExcess(800, 200) == 200,
     "scroll forward evicts the oldest full media batch");
-Check(GalleryWindowPolicy.TrimExcess(300, 100) == 0,
+Check(GalleryWindowPolicy.TrimExcess(600, 200) == 0,
     "scroll forward retains batches below bound");
-Check(GalleryWindowPolicy.TrimExcess(399, 100) == 100,
+Check(GalleryWindowPolicy.TrimExcess(799, 200) == 200,
     "window pruning happens in full batches");
-Check(GalleryWindowPolicy.PreviousBatchOffset(500) == 400 &&
+Check(GalleryWindowPolicy.PreviousBatchOffset(600) == 400 &&
       GalleryWindowPolicy.PreviousBatchOffset(0) == 0,
     "scroll backward never requests a negative SQLite offset");
+
+Check(GalleryWindowPolicy.TrimTailExcess(750, 200) == 150 &&
+    GalleryWindowPolicy.TrimTailExcess(800, 200) == 200,
+    "reverse prefetch evicts a partial final page without splitting the preceding page");
+Check(GalleryWindowPolicy.PrefetchDirection(7000, 10000, 1000, 1, true, true) == 1 &&
+    GalleryWindowPolicy.PrefetchDirection(1200, 10000, 1000, -1, true, true) == -1 &&
+    GalleryWindowPolicy.PrefetchDirection(1200, 10000, 1000, 1, true, true) == 0 &&
+    GalleryWindowPolicy.PrefetchDirection(9000, 10000, 1000, 1, true, false) == 0,
+    "directional prefetch before viewport boundary, without automatic reversal");
 
 Check(FavoriteRatingPolicy.IsLegacyFavorite(75), "4-star rating 75 imports as favorite");
 Check(FavoriteRatingPolicy.ToStars(75) == 4, "75 raw rating displays four stars");
@@ -359,7 +368,7 @@ try
     var pagingDb = new LibraryDatabase(Path.Combine(temp, "Paging", "library.sqlite"));
     await pagingDb.InitializeAsync();
     var pagingSource = await pagingDb.AddSourceAsync(Path.Combine(temp, "VirtualMedia"));
-    var synthetic = Enumerable.Range(0, 650).Select(i => new MediaFile(
+    var synthetic = Enumerable.Range(0, 1250).Select(i => new MediaFile(
         Path.Combine(temp, "VirtualMedia", $"{i:0000}.jpg"),
         $"{i:0000}.jpg", MediaKind.Photo, 200 + i,
         new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks + i)).ToArray();
@@ -367,7 +376,7 @@ try
     var baseTicks = new DateTime(2025, 1, 1, 0, 0, 0,
         DateTimeKind.Utc).Ticks;
     Check(await pagingDb.GetOffsetForDateAsync(baseTicks + 500,
-        sourceId: pagingSource.Id) == 149,
+        sourceId: pagingSource.Id) == 749,
         "date rail seeks by real dates in descending sort");
     Check(await pagingDb.GetOffsetForDateAsync(baseTicks + 500,
         ascending: true, sourceId: pagingSource.Id) == 500,
@@ -377,29 +386,29 @@ try
         "date rail respects user-selected source scope");
 
     var head = await pagingDb.GetPageAsync(0, GalleryWindowPolicy.BatchSize);
-    var tail = await pagingDb.GetPageAsync(600, GalleryWindowPolicy.BatchSize);
-    Check(head.Count == 100 && head[0].Name == "0649.jpg",
+    var tail = await pagingDb.GetPageAsync(1200, GalleryWindowPolicy.BatchSize);
+    Check(head.Count == 200 && head[0].Name == "1249.jpg",
         "paged SQLite browsing starts with newest indexed file");
     Check(tail.Count == 50 && tail[^1].Name == "0000.jpg",
         "partial last batch returns the final media without duplication");
-    Check((await pagingDb.GetPageAsync(100, 100))[0].Id != head[0].Id,
+    Check((await pagingDb.GetPageAsync(200, 200))[0].Id != head[0].Id,
         "consecutive pages select distinct indexed media");
     var retained = 0;
     var windowStart = 0;
-    for (var loaded = 0; loaded < 650; loaded += GalleryWindowPolicy.BatchSize)
+    for (var loaded = 0; loaded < 1250; loaded += GalleryWindowPolicy.BatchSize)
     {
-        var incoming = Math.Min(GalleryWindowPolicy.BatchSize, 650 - loaded);
+        var incoming = Math.Min(GalleryWindowPolicy.BatchSize, 1250 - loaded);
         var prune = Math.Min(retained, GalleryWindowPolicy.TrimExcess(retained, incoming));
         windowStart += prune;
         retained += incoming - prune;
         Check(retained <= GalleryWindowPolicy.MaxRetainedMedia,
             "gallery window stays within fixed media memory budget");
     }
-    Check(windowStart == 300 && retained == 350 && windowStart + retained == 650,
+    Check(windowStart == 600 && retained == 650 && windowStart + retained == 1250,
         "forward scrolling keeps an exact continuous absolute offset");
     var earlier = GalleryWindowPolicy.PreviousBatchOffset(windowStart);
-    Check(earlier == 200 &&
-        (await pagingDb.GetPageAsync(earlier, 100)).Count == 100,
+    Check(earlier == 400 &&
+        (await pagingDb.GetPageAsync(earlier, 200)).Count == 200,
         "reverse scrolling reloads an evicted SQLite batch");
 
 }

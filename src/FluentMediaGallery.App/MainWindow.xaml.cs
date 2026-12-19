@@ -26,7 +26,11 @@ public sealed partial class MainWindow : Window
     private string? _selectedFolderPath;
     private readonly ObservableCollection<MediaRow> _rows = new();
     private readonly ObservableCollection<RiverRow> _riverRows = new();
-    private int _riverGeneration;
+    private bool _riverReflowPending;
+    private long _lastGalleryMovement;
+    private double _lastGalleryOffset;
+    private int _scrollInputVersion;
+    private readonly DispatcherQueueTimer _riverReflowTimer;
     private double _lastRiverWidth;
     private readonly ShellThumbnailCache _thumbnailCache = new();
     private readonly List<ViewerWindow> _openViewers = new();
@@ -81,6 +85,10 @@ public sealed partial class MainWindow : Window
         _ratingImporter = new RatingImportService(_database, new ShellRatingReader());
         _favorites = new FavoritesService(_database, new ShellRatingReader(), new ShellRatingWriter());
         _uiDispatcher = DispatcherQueue.GetForCurrentThread();
+        _riverReflowTimer = _uiDispatcher.CreateTimer();
+        _riverReflowTimer.Interval = TimeSpan.FromMilliseconds(150);
+        _riverReflowTimer.IsRepeating = true;
+        _riverReflowTimer.Tick += async (_, _) => await ApplyPendingRiverReflowAsync();
 
         SourceItems.ItemsSource = _folderRows;
         MediaItems.ItemsSource = _rows;
@@ -91,7 +99,7 @@ public sealed partial class MainWindow : Window
         {
             _isReady = false;
             ++_queryVersion;
-            ++_riverGeneration;
+            _riverReflowTimer.Stop();
             ++_folderTreeVersion;
             ++_timelineSeekVersion;
             _activeOperation?.Cancel();
@@ -242,60 +250,75 @@ public sealed partial class MainWindow : Window
         RiverItems.Visibility = _layoutKey == "river" ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private async Task RebuildRiverAsync()
+    private Task RebuildRiverAsync()
     {
-        if (_layoutKey != "river") return;
-        var version = ++_riverGeneration;
-        var sample = _rows.ToArray();
+        _riverReflowPending = false;
+        if (_layoutKey != "river")
+        {
+            _riverRows.Clear();
+            return Task.CompletedTask;
+        }
+
+        // Stable page boundaries prevent eviction of the first batch from
+        // repacking every remaining row. Layout is pure arithmetic, no file IO;
+        // compute and apply in one UI turn rather than awaiting between edits.
         var width = RiverItems.ActualWidth > 1 ? RiverItems.ActualWidth
             : MediaItems.ActualWidth > 1 ? MediaItems.ActualWidth : 1050;
-        // One range caption for the current filtered gallery, not a new row
-        // for each month (which created isolated oversized logo tiles).
-        var rangeLabel = _timelineMinTicks > 0 && _timelineMaxTicks >= _timelineMinTicks
+        var rows = new List<RiverRow>();
+        // Keep the original overall date caption only at the absolute start.
+        var rangeLabel = _windowStartOffset == 0 && _timelineMinTicks > 0 &&
+            _timelineMaxTicks >= _timelineMinTicks
             ? $"{new DateTime(_timelineMinTicks, DateTimeKind.Utc).ToLocalTime():d MMMM yyyy} – " +
               $"{new DateTime(_timelineMaxTicks, DateTimeKind.Utc).ToLocalTime():d MMMM yyyy}"
             : "";
-        var built = await Task.Run(() => RiverLayout.BuildWithDimensions(sample, width, rangeLabel));
-        if (version != _riverGeneration || _layoutKey != "river") return;
-        var rows = built.Rows;
-        // Preserve completed row visuals, thumbnails and current scroll position.
-        // Only a changed final row (or the tail after a resize) is replaced.
-        var common = 0;
-        while (common < _riverRows.Count && common < rows.Count &&
-               SameRiverRow(_riverRows[common], rows[common]))
-            common++;
-        while (_riverRows.Count > common) _riverRows.RemoveAt(_riverRows.Count - 1);
-        for (var i = common; i < rows.Count; i++) _riverRows.Add(rows[i]);
+        foreach (var page in _rows.Chunk(PageSize))
+            rows.AddRange(RiverLayout.Build(page, width, rows.Count == 0 ? rangeLabel : ""));
 
-        // Save discovered aspect ratios for subsequent launches and repeated
-        // gallery sessions. A failed cache write must not block photo browsing.
-        if (built.DimensionsToCache.Count != 0)
+        // Preserve the actual overlapping RiverRow objects. A prefix eviction
+        // is a prefix removal, not a reset/replacement of the entire ListView.
+        var oldByFirst = _riverRows.Where(row => row.Tiles.Count > 0)
+            .ToDictionary(row => row.Tiles[0].Media);
+        for (var i = 0; i < rows.Count; i++)
+            if (oldByFirst.TryGetValue(rows[i].Tiles[0].Media, out var old) &&
+                SameRiverRow(old, rows[i])) rows[i] = old;
+
+        var keep = new HashSet<RiverRow>(rows, ReferenceEqualityComparer.Instance);
+        for (var i = _riverRows.Count - 1; i >= 0; i--)
+            if (!keep.Contains(_riverRows[i])) _riverRows.RemoveAt(i);
+        for (var i = 0; i < rows.Count; i++)
         {
-            try
-            {
-                await _database.CacheImageDimensionsAsync(built.DimensionsToCache);
-                if (version != _riverGeneration) return;
+            if (i < _riverRows.Count && ReferenceEquals(_riverRows[i], rows[i])) continue;
+            _riverRows.Insert(i, rows[i]);
+        }
+        return Task.CompletedTask;
+    }
 
-                // Also refresh in-memory records. Otherwise a resize would
-                // rewrite the same cached dimensions again and again until
-                // the next SQLite page reload.
-                var byId = built.DimensionsToCache.ToDictionary(d => d.Id);
-                foreach (var row in _rows)
-                {
-                    if (!byId.TryGetValue(row.Entry.Id, out var d) ||
-                        row.Entry.LastWriteUtcTicks != d.ModifiedUtcTicks ||
-                        row.Entry.Size != d.Size) continue;
-                    row.UpdateEntry(row.Entry with
-                    {
-                        PixelWidth = d.Width,
-                        PixelHeight = d.Height
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                OperationStatus.Text = "Cache wymiarów zdjęć: " + ex.Message;
-            }
+    private async Task ApplyPendingRiverReflowAsync()
+    {
+        if (!_riverReflowPending || !_isReady || _layoutKey != "river")
+        {
+            _riverReflowTimer.Stop();
+            return;
+        }
+        if (_loadingPage || _loadingMore || _suppressScrollPaging || _timelineDragging ||
+            Environment.TickCount64 - _lastGalleryMovement < 250) return;
+        var version = _queryVersion;
+        var timeline = _timelineSeekVersion;
+        var oldOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
+        var anchor = CaptureScrollAnchor(oldOffset);
+        _suppressScrollPaging = true;
+        try
+        {
+            await RebuildRiverAsync();
+            await RestoreGalleryScrollAsync(anchor, oldOffset, version);
+        }
+        catch (Exception ex)
+        {
+            if (version == _queryVersion) OperationStatus.Text = "Wymiary miniatur: " + ex.Message;
+        }
+        finally
+        {
+            if (version == _queryVersion && timeline == _timelineSeekVersion) _suppressScrollPaging = false;
         }
     }
 
@@ -306,7 +329,10 @@ public sealed partial class MainWindow : Window
         var token = _dimensionProbeCancellation.Token;
         var generation = _queryVersion;
         if (_layoutKey != "river") return;
-        var visible = _rows.Where(row => row.Entry.PixelWidth <= 0 || row.Entry.PixelHeight <= 0).ToArray();
+        var firstVisible = Math.Max(0, EstimateVisibleMediaIndex());
+        var visible = _rows.Select((row, index) => (row, index))
+            .Where(item => item.row.Entry.PixelWidth <= 0 || item.row.Entry.PixelHeight <= 0)
+            .OrderBy(item => Math.Abs(item.index - firstVisible)).Select(item => item.row).ToArray();
         if (visible.Length == 0) return;
 
         // Do not await this work from painting, scrolling, or timeline handlers.
@@ -338,26 +364,10 @@ public sealed partial class MainWindow : Window
                             PixelWidth = d.Width, PixelHeight = d.Height
                         });
                     }
-                    // Reflow after the background header probe, preserving the
-                    // current media anchor even far below the first row.
-                    var viewer = CurrentGalleryScroll();
-                    if (_layoutKey == "river" && !_loadingMore && !_loadingPage && !_timelineDragging)
-                    {
-                        var oldOffset = viewer?.VerticalOffset ?? 0;
-                        var anchor = CaptureScrollAnchor(oldOffset);
-                        _suppressScrollPaging = true;
-                        try
-                        {
-                            await RebuildRiverAsync();
-                            if (generation == _queryVersion)
-                                RestoreGalleryScroll(ResolveScrollAnchor(anchor) ?? oldOffset, generation);
-                        }
-                        catch
-                        {
-                            if (generation == _queryVersion) _suppressScrollPaging = false;
-                            throw;
-                        }
-                    }
+                    // Coalesce dimension changes and reflow only when the user
+                    // has stopped scrolling. Paging itself applies pending geometry.
+                    _riverReflowPending = true;
+                    _riverReflowTimer.Start();
                 }
             }
             catch (OperationCanceledException) { /* User moved to another page. */ }
@@ -389,16 +399,14 @@ public sealed partial class MainWindow : Window
         return true;
     }
 
-    private async void RiverItems_SizeChanged(object sender, SizeChangedEventArgs e)
+    private void RiverItems_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!_isReady || _layoutKey != "river" ||
             Math.Abs(e.NewSize.Width - _lastRiverWidth) < 24) return;
         _lastRiverWidth = e.NewSize.Width;
-        try { await RebuildRiverAsync(); }
-        catch (Exception ex)
-        {
-            if (_isReady) OperationStatus.Text = "Błąd układu galerii: " + ex.Message;
-        }
+        _riverReflowPending = true;
+        _lastGalleryMovement = Environment.TickCount64;
+        _riverReflowTimer.Start();
     }
 
     private void RiverItems_ContainerContentChanging(ListViewBase sender,
@@ -422,7 +430,7 @@ public sealed partial class MainWindow : Window
         if (context is null) return;
         var version = ++_queryVersion;
         if (!requestedOffset.HasValue) ++_timelineSeekVersion;
-        ++_riverGeneration;
+        _riverReflowPending = false;
         _loadingPage = true;
         _dimensionProbeCancellation?.Cancel();
         _pagingBoundaryArmed = false;
@@ -567,7 +575,12 @@ public sealed partial class MainWindow : Window
     {
         var scroll = CurrentGalleryScroll();
         if (scroll is null) return 0;
-        var pixels = Math.Max(0, scroll.VerticalOffset);
+        return EstimateMediaIndexAtOffset(scroll.VerticalOffset);
+    }
+
+    private int EstimateMediaIndexAtOffset(double offset)
+    {
+        var pixels = Math.Max(0, offset);
         if (_layoutKey != "river")
         {
             var wrap = MediaItems.ItemsPanelRoot as ItemsWrapGrid;
@@ -675,26 +688,88 @@ public sealed partial class MainWindow : Window
         {
             if (!_isReady || version != _queryVersion) return;
             CurrentGalleryScroll()?.ChangeView(null, 0, null, true);
+            _lastGalleryOffset = 0;
             _suppressScrollPaging = false;
         });
     }
 
-    private void RestoreGalleryScroll(double targetOffset, int version)
+    private async Task RestoreGalleryScrollAsync(ScrollAnchor? anchor, double fallbackOffset, int version)
     {
-        _suppressScrollPaging = true;
-        // Defer until the virtualized ItemsPanel has measured inserted/removed rows.
-        _uiDispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        var scroll = CurrentGalleryScroll();
+        if (scroll is null || version != _queryVersion) return;
+        var layout = _layoutKey;
+        var input = _scrollInputVersion;
+        var seekVersion = _timelineSeekVersion;
+        // Keep paging suppressed until the virtualized panel has committed
+        // its new extent. Retry only while no new physical wheel input occurs.
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            if (!_isReady || version != _queryVersion) return;
-            var scroll = CurrentGalleryScroll();
-            if (scroll is not null)
+            if (!_isReady || version != _queryVersion || seekVersion != _timelineSeekVersion ||
+                layout != _layoutKey || !ReferenceEquals(scroll, CurrentGalleryScroll()) ||
+                (attempt > 0 && input != _scrollInputVersion)) return;
+            scroll.UpdateLayout();
+            var target = ResolveScrollAnchor(anchor) ?? fallbackOffset;
+            if (anchor is { } saved && TryGetAnchorContainer(saved.MediaId, out var container) &&
+                TryGetContainerTop(container, scroll, out var top))
+                target = scroll.VerticalOffset + top + saved.OffsetWithinBand;
+            target = Math.Clamp(target, 0, scroll.ScrollableHeight);
+            if (Math.Abs(scroll.VerticalOffset - target) <= 0.75)
             {
-                scroll.UpdateLayout();
-                scroll.ChangeView(null,
-                    Math.Clamp(targetOffset, 0, scroll.ScrollableHeight), null, true);
+                _lastGalleryOffset = scroll.VerticalOffset;
+                if (attempt > 0) return;
+                // The first synchronous layout can still report the old extent.
+                await Task.Delay(18);
+                continue;
             }
-            _suppressScrollPaging = false;
-        });
+            scroll.ChangeView(null, target, null, true);
+            await Task.Delay(18);
+        }
+        if (version == _queryVersion && ReferenceEquals(scroll, CurrentGalleryScroll()))
+            _lastGalleryOffset = scroll.VerticalOffset;
+    }
+
+    private bool TryGetAnchorContainer(long mediaId, out FrameworkElement container)
+    {
+        object? item = _layoutKey == "river"
+            ? _riverRows.FirstOrDefault(band => band.Tiles.Any(tile => tile.Media.Entry.Id == mediaId))
+            : _rows.FirstOrDefault(row => row.Entry.Id == mediaId);
+        var list = _layoutKey == "river" ? (ListViewBase)RiverItems : MediaItems;
+        if (item is not null && list.ContainerFromItem(item) is FrameworkElement element)
+        {
+            container = element;
+            return true;
+        }
+        container = null!;
+        return false;
+    }
+
+    private static bool TryGetContainerTop(FrameworkElement container, ScrollViewer scroll, out double top)
+    {
+        try
+        {
+            top = container.TransformToVisual(scroll).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
+            return double.IsFinite(top) && container.ActualHeight > 0;
+        }
+        catch (Exception) { top = 0; return false; }
+    }
+
+    private ScrollAnchor? CaptureRealizedAnchor(ScrollViewer scroll)
+    {
+        var list = _layoutKey == "river" ? (ListViewBase)RiverItems : MediaItems;
+        var count = _layoutKey == "river" ? _riverRows.Count : _rows.Count;
+        ScrollAnchor? best = null;
+        var bestTop = double.MaxValue;
+        for (var i = 0; i < count; i++)
+        {
+            if (list.ContainerFromIndex(i) is not FrameworkElement container ||
+                !TryGetContainerTop(container, scroll, out var top) ||
+                top + container.ActualHeight <= 0 || top >= scroll.ViewportHeight ||
+                top >= bestTop) continue;
+            var id = _layoutKey == "river" ? _riverRows[i].Tiles[0].Media.Entry.Id : _rows[i].Entry.Id;
+            best = new ScrollAnchor(id, -top);
+            bestTop = top;
+        }
+        return best;
     }
 
     private readonly record struct ScrollAnchor(long MediaId, double OffsetWithinBand);
@@ -712,6 +787,8 @@ public sealed partial class MainWindow : Window
     private ScrollAnchor? CaptureScrollAnchor(double scrollOffset)
     {
         if (_rows.Count == 0) return null;
+        if (CurrentGalleryScroll() is { } scroll && CaptureRealizedAnchor(scroll) is { } realized)
+            return realized;
         if (_layoutKey != "river")
         {
             var (height, columns) = SquareGeometry();
@@ -794,21 +871,34 @@ public sealed partial class MainWindow : Window
         if (next >= _matchedCount) return;
 
         var version = _queryVersion;
+        var timeline = _timelineSeekVersion;
         _loadingMore = true;
         try
         {
-            var scroll = CurrentGalleryScroll();
-            var oldOffset = scroll?.VerticalOffset ?? 0;
-            var anchor = CaptureScrollAnchor(oldOffset);
             var items = await _database.GetPageAsync(next, PageSize,
                 context.FavoritesOnly, context.Search,
                 sourceId: context.SourceId, folderPath: context.FolderPath,
                 sortKey: context.SortKey);
-            if (version != _queryVersion || items.Count == 0) return;
+            if (version != _queryVersion || timeline != _timelineSeekVersion || items.Count == 0) return;
 
+            // Capture AFTER the SQLite await, immediately before mutating.
+            var oldOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
+            var anchor = CaptureScrollAnchor(oldOffset);
             var prune = Math.Min(_rows.Count,
                 GalleryWindowPolicy.TrimExcess(_rows.Count, items.Count));
-            var removedHeight = ApproximateTopHeight(prune); // fallback only
+            var anchorIndex = anchor is { } saved
+                ? _rows.ToList().FindIndex(row => row.Entry.Id == saved.MediaId) : -1;
+            // User may have reversed direction during the query. Do not evict
+            // the item currently being viewed; discard this prefetch instead.
+            if (prune > 0 && (anchorIndex < prune || anchorIndex < 0))
+            {
+                _pagingBoundaryArmed = true;
+                return;
+            }
+
+            var removedHeight = ApproximateTopHeight(prune);
+            var needsRestore = prune > 0 || _riverReflowPending;
+            _suppressScrollPaging = true;
             foreach (var item in items) _rows.Add(new MediaRow(item));
             for (var i = 0; i < prune; i++)
             {
@@ -817,20 +907,30 @@ public sealed partial class MainWindow : Window
                 evicted.ReleaseThumbnail();
             }
             _windowStartOffset += prune;
-
             await RebuildRiverAsync();
-            if (version != _queryVersion) return;
+            if (needsRestore)
+                await RestoreGalleryScrollAsync(anchor, Math.Max(0, oldOffset - removedHeight), version);
+            if (version != _queryVersion || timeline != _timelineSeekVersion) return;
             UpdateGalleryProgress();
             ScheduleDimensionProbe();
-            if (prune > 0)
-                RestoreGalleryScroll(
-                    ResolveScrollAnchor(anchor) ?? (oldOffset - removedHeight), version);
+            // The first upcoming tiles get a small head start; the native
+            // virtualization still drives actual visible thumbnail requests.
+            foreach (var row in _rows.Skip(_rows.Count - items.Count).Take(16))
+                row.EnsureThumbnail(_thumbnailCache, _uiDispatcher);
         }
         catch (Exception ex)
         {
             if (version == _queryVersion) OperationStatus.Text = "Błąd wczytywania kolejnych mediów: " + ex.Message;
         }
-        finally { _loadingMore = false; }
+        finally
+        {
+            _loadingMore = false;
+            if (version == _queryVersion && timeline == _timelineSeekVersion)
+            {
+                _lastGalleryOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
+                _suppressScrollPaging = false;
+            }
+        }
     }
 
     private async Task PrependEarlierAsync()
@@ -839,6 +939,7 @@ public sealed partial class MainWindow : Window
             _appliedContext is not { } context) return;
 
         var version = _queryVersion;
+        var timeline = _timelineSeekVersion;
         var previous = GalleryWindowPolicy.PreviousBatchOffset(_windowStartOffset);
         var count = _windowStartOffset - previous;
         if (count == 0) return;
@@ -846,17 +947,30 @@ public sealed partial class MainWindow : Window
         _loadingMore = true;
         try
         {
-            var scroll = CurrentGalleryScroll();
-            var oldOffset = scroll?.VerticalOffset ?? 0;
-            var anchor = CaptureScrollAnchor(oldOffset);
             var items = await _database.GetPageAsync(previous, count,
                 context.FavoritesOnly, context.Search,
                 sourceId: context.SourceId, folderPath: context.FolderPath,
                 sortKey: context.SortKey);
-            if (version != _queryVersion || items.Count == 0) return;
+            if (version != _queryVersion || timeline != _timelineSeekVersion || items.Count != count) return;
 
+            var oldOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
+            var anchor = CaptureScrollAnchor(oldOffset);
             var prune = Math.Min(_rows.Count,
-                GalleryWindowPolicy.TrimExcess(_rows.Count, items.Count));
+                GalleryWindowPolicy.TrimTailExcess(_rows.Count, items.Count));
+            // If direction changed while fetching, don't evict the current
+            // viewport. Add a conservative row margin for wide layouts.
+            var scroll = CurrentGalleryScroll();
+            var visibleEnd = EstimateMediaIndexAtOffset(oldOffset + (scroll?.ViewportHeight ?? 0));
+            var anchorIndex = anchor is { } saved
+                ? _rows.ToList().FindIndex(row => row.Entry.Id == saved.MediaId) : -1;
+            if (prune > 0 && (anchorIndex < 0 ||
+                Math.Max(visibleEnd, anchorIndex) + 32 >= _rows.Count - prune))
+            {
+                _pagingBoundaryArmed = true;
+                return;
+            }
+
+            _suppressScrollPaging = true;
             for (var i = items.Count - 1; i >= 0; i--)
                 _rows.Insert(0, new MediaRow(items[i]));
             _windowStartOffset = previous;
@@ -869,18 +983,27 @@ public sealed partial class MainWindow : Window
             }
 
             await RebuildRiverAsync();
-            if (version != _queryVersion) return;
             var insertedHeight = ApproximateTopHeight(items.Count);
+            await RestoreGalleryScrollAsync(anchor, oldOffset + insertedHeight, version);
+            if (version != _queryVersion || timeline != _timelineSeekVersion) return;
             UpdateGalleryProgress();
             ScheduleDimensionProbe();
-            RestoreGalleryScroll(
-                ResolveScrollAnchor(anchor) ?? (oldOffset + insertedHeight), version);
+            foreach (var row in _rows.Take(items.Count).TakeLast(16))
+                row.EnsureThumbnail(_thumbnailCache, _uiDispatcher);
         }
         catch (Exception ex)
         {
             if (version == _queryVersion) OperationStatus.Text = "Błąd wczytywania poprzednich mediów: " + ex.Message;
         }
-        finally { _loadingMore = false; }
+        finally
+        {
+            _loadingMore = false;
+            if (version == _queryVersion && timeline == _timelineSeekVersion)
+            {
+                _lastGalleryOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
+                _suppressScrollPaging = false;
+            }
+        }
     }
 
     private static ScrollViewer? FindScrollViewer(DependencyObject root)
@@ -920,13 +1043,18 @@ public sealed partial class MainWindow : Window
             new PointerEventHandler(GalleryWheel_PointerWheelChanged), true);
     }
 
-    private void GalleryWheel_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    private async void GalleryWheel_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        // A physical wheel gesture is the user's explicit request to fetch
-        // another batch. Programmatic ChangeView events never rearm paging,
-        // so they cannot create the top/middle oscillation seen on Dominator.
-        if (!_loadingMore && !_timelineDragging && !_suppressScrollPaging)
-            _pagingBoundaryArmed = true;
+        ++_scrollInputVersion;
+        _lastGalleryMovement = Environment.TickCount64;
+        if (_loadingMore || _loadingPage || _timelineDragging || _suppressScrollPaging) return;
+        var scroll = CurrentGalleryScroll();
+        if (scroll is null || sender is not UIElement element) return;
+        var delta = e.GetCurrentPoint(element).Properties.MouseWheelDelta;
+        if (delta == 0) return;
+        _pagingBoundaryArmed = true;
+        // A wheel gesture at the very edge may not raise ViewChanged at all.
+        await TryPrefetchAsync(scroll, delta < 0 ? 1 : -1);
     }
 
     private void TrackScroll(DependencyObject? root)
@@ -942,32 +1070,34 @@ public sealed partial class MainWindow : Window
 
     private async void GalleryScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
-        if (sender is not ScrollViewer scroll || !ReferenceEquals(scroll, CurrentGalleryScroll()) ||
-            _loadingPage || _loadingMore || _suppressScrollPaging || _timelineDragging) return;
-
+        if (sender is not ScrollViewer scroll || !ReferenceEquals(scroll, CurrentGalleryScroll())) return;
+        var delta = scroll.VerticalOffset - _lastGalleryOffset;
+        _lastGalleryOffset = scroll.VerticalOffset;
+        if (_loadingPage || _suppressScrollPaging || _timelineDragging) return;
+        if (Math.Abs(delta) > 0.5)
+            _lastGalleryMovement = Environment.TickCount64;
         UpdateTimelinePosition();
-
-        // Intermediate notifications fire repeatedly while a user drags a
-        // thumb. Reacting to them while replacing mosaic bands previously
-        // caused the scrollbar to bounce between the top and the middle.
-        if (e.IsIntermediate) return;
-
-        var nearTop = scroll.VerticalOffset < Math.Min(130, scroll.ViewportHeight * 0.25);
-        var nearBottom = scroll.VerticalOffset + scroll.ViewportHeight >=
-            scroll.ExtentHeight - scroll.ViewportHeight * 0.8 &&
-            scroll.ExtentHeight > scroll.ViewportHeight;
-
-        if (!nearTop && !nearBottom)
-        {
+        if (_loadingMore || Math.Abs(delta) <= 0.5) return;
+        // A gesture or intermediate scroll can prefetch before reaching an edge.
+        // Programmatic restore is suppressed; direction prevents ping-pong.
+        if (e.IsIntermediate || GalleryWindowPolicy.PrefetchDirection(scroll.VerticalOffset,
+            scroll.ExtentHeight, scroll.ViewportHeight, Math.Sign(delta),
+            _windowStartOffset > 0, _windowStartOffset + _rows.Count < _matchedCount) == 0)
             _pagingBoundaryArmed = true;
-            return;
-        }
-        if (!_pagingBoundaryArmed) return;
+        await TryPrefetchAsync(scroll, Math.Sign(delta));
+    }
+
+    private async Task TryPrefetchAsync(ScrollViewer scroll, int direction)
+    {
+        if (!_pagingBoundaryArmed || !_isReady || _loadingPage || _loadingMore ||
+            _suppressScrollPaging || _timelineDragging) return;
+        var action = GalleryWindowPolicy.PrefetchDirection(scroll.VerticalOffset,
+            scroll.ExtentHeight, scroll.ViewportHeight, direction,
+            _windowStartOffset > 0, _windowStartOffset + _rows.Count < _matchedCount);
+        if (action == 0) return;
         _pagingBoundaryArmed = false;
-        if (nearTop && _windowStartOffset > 0)
-            await PrependEarlierAsync();
-        else if (nearBottom)
-            await AppendMoreAsync();
+        if (action > 0) await AppendMoreAsync();
+        else await PrependEarlierAsync();
     }
 
     private void UpdateSortCaption()
@@ -1028,6 +1158,7 @@ public sealed partial class MainWindow : Window
             ViewModeBox.SelectedItem is not ComboBoxItem chosen) return;
         _layoutKey = chosen.Tag?.ToString() ?? "square";
         ApplyLayoutMode();
+        _lastGalleryOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
         try
         {
             await _database.SetViewPreferenceAsync(CurrentViewKey(), _sortKey, _layoutKey);
