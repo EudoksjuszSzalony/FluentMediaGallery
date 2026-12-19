@@ -56,8 +56,8 @@ public sealed partial class ViewerWindow : Window
     private double _imageWidth;
     private double _imageHeight;
     private double _fitScale = 1;
-    // The image's layout size is 50% of decoded pixels. This permits 5–500%
-    // real zoom while keeping WinUI ScrollViewer.zoomFactor within [0.1, 10].
+    // The image's layout size is 50% of decoded pixels. This permits 5–800%
+    // real zoom while keeping WinUI ScrollViewer.zoomFactor within [0.1, 16].
     private const double ImageBaseScale = 0.5;
     private double _currentPercent = 100;
     private bool _fitToWindow = true;
@@ -84,6 +84,11 @@ public sealed partial class ViewerWindow : Window
     private bool _loopVideo;
     private uint? _videoSeekPointerId;
     private int _videoSeekVersion;
+    private bool _videoWantsPlayback;
+    private bool _resumeAfterVideoSeek;
+    private double? _pendingVideoSeek;
+    private long _videoSeekRefreshAfter;
+    private DispatcherQueueTimer? _videoSeekTimer;
     private double _videoDurationSeconds;
     private Pointer? _panPointer;
     private Point _panLastPoint;
@@ -109,6 +114,12 @@ public sealed partial class ViewerWindow : Window
         _videoUiTimer = _dispatcher.CreateTimer();
         _videoUiTimer.Interval = TimeSpan.FromMilliseconds(200);
         _videoUiTimer.Tick += (_, _) => RefreshVideoControls();
+        // Coalesce mouse moves: seek to the newest requested frame at most
+        // once per 60 ms while dragging, rather than flooding the decoder.
+        _videoSeekTimer = _dispatcher.CreateTimer();
+        _videoSeekTimer.Interval = TimeSpan.FromMilliseconds(60);
+        _videoSeekTimer.IsRepeating = true;
+        _videoSeekTimer.Tick += (_, _) => FlushVideoScrub();
         VideoSeekSlider.AddHandler(UIElement.PointerPressedEvent,
             new PointerEventHandler(VideoSeek_Pressed), true);
         VideoSeekSlider.AddHandler(UIElement.PointerReleasedEvent,
@@ -478,7 +489,8 @@ public sealed partial class ViewerWindow : Window
         activePlayer.MediaFailed += _videoFailedHandler;
         _videoControlsReady = false;
         _videoDurationSeconds = 0;
-        _videoSeekPointerId = null;
+        ResetVideoScrub();
+        _videoWantsPlayback = true;
         _updatingVideoControls = true;
         try
         {
@@ -533,6 +545,8 @@ public sealed partial class ViewerWindow : Window
         {
             if (!IsCurrentVideo(sender, version)) return;
             _videoControlsReady = false;
+            _videoWantsPlayback = false;
+            ResetVideoScrub();
             _videoUiTimer?.Stop();
             VideoSeekSlider.IsEnabled = false;
             SetVideoControlsVisible(false);
@@ -550,7 +564,8 @@ public sealed partial class ViewerWindow : Window
         // Idempotent: navigation and ShowCurrentAsync can both call this.
         _videoUiTimer?.Stop();
         _videoControlsReady = false;
-        _videoSeekPointerId = null;
+        _videoWantsPlayback = false;
+        ResetVideoScrub();
         if (_ready) SetVideoControlsVisible(false);
         if (_videoSource is null) return;
         ++_videoVersion;
@@ -645,12 +660,16 @@ public sealed partial class ViewerWindow : Window
             var session = player.PlaybackSession;
             _videoDurationSeconds = Math.Max(0, session.NaturalDuration.TotalSeconds);
             var position = Math.Clamp(session.Position.TotalSeconds, 0, _videoDurationSeconds);
-            var playing = session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering;
+            var playing = !_videoSeekPointerId.HasValue && _videoWantsPlayback &&
+                (session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering);
             _updatingVideoControls = true;
             VideoPlayButton.Content = VideoCenterButton.Content = playing ? "Ⅱ" : "▶";
             VideoDurationText.Text = VideoTime(_videoDurationSeconds);
-            VideoSeekSlider.IsEnabled = session.CanSeek && _videoDurationSeconds > 0;
-            if (!_videoSeekPointerId.HasValue)
+            // A transient buffering state must not disable the slider and
+            // steal pointer capture while the user is still dragging.
+            VideoSeekSlider.IsEnabled = _videoSeekPointerId.HasValue ||
+                (session.CanSeek && _videoDurationSeconds > 0);
+            if (!_videoSeekPointerId.HasValue && Environment.TickCount64 >= _videoSeekRefreshAfter)
             {
                 VideoPositionText.Text = VideoTime(position);
                 VideoSeekSlider.Value = _videoDurationSeconds > 0 ? position / _videoDurationSeconds * 1000 : 0;
@@ -665,12 +684,15 @@ public sealed partial class ViewerWindow : Window
 
     private void VideoPlayPause_Click(object sender, RoutedEventArgs e)
     {
-        if (!_videoControlsReady || _videoSource is null || _videoPlayer is not { } player) return;
+        if (!_videoControlsReady || _videoSource is null || _videoPlayer is not { } player ||
+            _videoSeekPointerId.HasValue) return;
         TryReleaseVideo(() =>
         {
-            if (player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering)
-                player.Pause();
+            var playing = _videoWantsPlayback &&
+                (player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering);
+            if (playing) player.Pause();
             else player.Play();
+            _videoWantsPlayback = !playing;
         });
         RefreshVideoControls();
     }
@@ -702,30 +724,87 @@ public sealed partial class ViewerWindow : Window
 
     private void VideoSeek_Pressed(object sender, PointerRoutedEventArgs e)
     {
-        if (!_videoControlsReady || !VideoSeekSlider.IsEnabled) return;
+        if (!_videoControlsReady || !VideoSeekSlider.IsEnabled || _videoSeekPointerId.HasValue ||
+            _videoSource is null || _videoPlayer is not { } player) return;
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse &&
+            !e.GetCurrentPoint(VideoSeekSlider).Properties.IsLeftButtonPressed) return;
+
         _videoSeekPointerId = e.Pointer.PointerId;
         _videoSeekVersion = _videoVersion;
+        _pendingVideoSeek = null;
+        _resumeAfterVideoSeek = false;
+        TryReleaseVideo(() =>
+        {
+            var session = player.PlaybackSession;
+            _resumeAfterVideoSeek = _videoWantsPlayback &&
+                (session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering);
+            if (_resumeAfterVideoSeek) player.Pause();
+        });
+        // Track clicks may update Value before the bubbled PointerPressed.
+        _pendingVideoSeek = VideoSeekSlider.Value;
+        FlushVideoScrub();
+        _videoSeekTimer?.Start();
+    }
+
+    private void FlushVideoScrub()
+    {
+        if (!_videoSeekPointerId.HasValue || _videoSeekVersion != _videoVersion ||
+            !_videoControlsReady || !_pendingVideoSeek.HasValue) return;
+        var value = _pendingVideoSeek.Value;
+        _pendingVideoSeek = null;
+        SeekVideo(value);
+    }
+
+    private void EndVideoScrub(uint pointerId, bool commit)
+    {
+        if (_videoSeekPointerId != pointerId) return;
+        var version = _videoSeekVersion;
+        var resume = _resumeAfterVideoSeek;
+        var value = VideoSeekSlider.Value;
+        ResetVideoScrub();
+        if (!_ready || !_videoControlsReady || version != _videoVersion ||
+            _videoSource is null || _videoPlayer is not { } player) return;
+
+        if (commit)
+        {
+            // Always apply the final position, even if the last move hasn't
+            // reached the preview timer. Let the native decoder catch up.
+            SeekVideo(value);
+            _videoSeekRefreshAfter = Environment.TickCount64 + 350;
+        }
+        if (resume)
+            TryReleaseVideo(player.Play);
+        RefreshVideoControls();
+    }
+
+    private void ResetVideoScrub()
+    {
+        _videoSeekTimer?.Stop();
+        _videoSeekPointerId = null;
+        _pendingVideoSeek = null;
+        _resumeAfterVideoSeek = false;
+        _videoSeekRefreshAfter = 0;
     }
 
     private void VideoSeek_Released(object sender, PointerRoutedEventArgs e)
-    {
-        if (_videoSeekPointerId != e.Pointer.PointerId) return;
-        _videoSeekPointerId = null;
-        if (_videoSeekVersion == _videoVersion) SeekVideo(VideoSeekSlider.Value);
-    }
+        => EndVideoScrub(e.Pointer.PointerId, commit: true);
 
     private void VideoSeek_Canceled(object sender, PointerRoutedEventArgs e)
-    {
-        if (_videoSeekPointerId != e.Pointer.PointerId) return;
-        _videoSeekPointerId = null;
-        RefreshVideoControls();
-    }
+        => EndVideoScrub(e.Pointer.PointerId, commit: false);
 
     private void VideoSeek_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
     {
         if (_updatingVideoControls || !_videoControlsReady || _videoSource is null) return;
         VideoPositionText.Text = VideoTime(e.NewValue / 1000 * _videoDurationSeconds);
-        if (!_videoSeekPointerId.HasValue) SeekVideo(e.NewValue);
+        if (_videoSeekPointerId.HasValue)
+        {
+            _pendingVideoSeek = e.NewValue;
+        }
+        else
+        {
+            SeekVideo(e.NewValue);
+            _videoSeekRefreshAfter = Environment.TickCount64 + 350;
+        }
     }
 
     private void SeekVideo(double value)
@@ -828,7 +907,7 @@ public sealed partial class ViewerWindow : Window
                 await Task.Delay(25);
                 if (!_ready || ticket != _loadVersion ||
                     !ReferenceEquals(FullImage.Source, bitmap) || !_fitToWindow) return;
-                var target = Math.Clamp(_fitScale / ImageBaseScale, 0.1, 10);
+                var target = Math.Clamp(_fitScale / ImageBaseScale, ZoomScroll.MinZoomFactor, ZoomScroll.MaxZoomFactor);
                 if (Math.Abs(ZoomScroll.ZoomFactor - target) < 0.002 &&
                     ZoomScroll.HorizontalOffset < 1 && ZoomScroll.VerticalOffset < 1)
                     break;
@@ -895,7 +974,7 @@ public sealed partial class ViewerWindow : Window
         if (!fitting) _fitToWindow = false;
         // Public percentage is relative to decoded image pixels. Internal
         // ScrollViewer factor is relative to the half-size layout image.
-        var target = Math.Clamp(percent / (100 * ImageBaseScale), 0.1, 10);
+        var target = Math.Clamp(percent / (100 * ImageBaseScale), ZoomScroll.MinZoomFactor, ZoomScroll.MaxZoomFactor);
         _currentPercent = target * ImageBaseScale * 100;
         _updatingZoom = true;
         try
@@ -950,13 +1029,13 @@ public sealed partial class ViewerWindow : Window
 
     private void ZoomFit_Click(object sender, RoutedEventArgs e) => FitToWindow();
 
-    // Fit is an actual stop between 25..500%, not a hardcoded 100% label.
+    // Fit is an actual stop within the supported zoom range, not a hardcoded 100% label.
     private void ZoomStep(int direction)
     {
         if (_imageWidth <= 0) return;
         var fit = Math.Round(_fitScale * 100);
-        var stops = new[] { 5d, 10, 15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400, 500, fit }
-            .Where(p => p >= 5 && p <= 500).Distinct().OrderBy(p => p).ToArray();
+        var stops = new[] { 5d, 10, 15, 25, 33, 50, 67, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 700, 800, fit }
+            .Where(p => p >= ZoomSlider.Minimum && p <= ZoomSlider.Maximum).Distinct().OrderBy(p => p).ToArray();
         var next = direction > 0
             ? stops.FirstOrDefault(p => p > _currentPercent + 0.5, stops[^1])
             : stops.LastOrDefault(p => p < _currentPercent - 0.5, stops[0]);
@@ -1311,8 +1390,11 @@ public sealed partial class ViewerWindow : Window
 
     private void Viewer_MouseWheel(object sender, PointerRoutedEventArgs e)
     {
-        if (!_ready || _isVideo) return;
-        if (_panPointer is not null) { e.Handled = true; return; }
+        if (!_ready) return;
+        // Keep wheel input over video sliders local; the video surface itself
+        // navigates exactly like a photo. Never change source during a drag.
+        if (_panPointer is not null || _videoSeekPointerId.HasValue) { e.Handled = true; return; }
+        if (_isVideo && IsInsideVideoSlider(e.OriginalSource as DependencyObject)) return;
         var delta = e.GetCurrentPoint(PhotoSurface).Properties.MouseWheelDelta;
         if (delta != 0)
         {

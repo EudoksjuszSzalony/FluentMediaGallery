@@ -66,7 +66,7 @@
                           SizeChanged="ZoomScroll_SizeChanged"
                           HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
                           HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
-                          ZoomMode="Enabled" MinZoomFactor="0.1" MaxZoomFactor="10"
+                          ZoomMode="Enabled" MinZoomFactor="0.1" MaxZoomFactor="16"
                           HorizontalScrollMode="Auto" VerticalScrollMode="Auto"
                           HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
                           ViewChanged="ZoomScroll_ViewChanged">
@@ -200,7 +200,7 @@
                 <TextBlock Grid.Column="2" x:Name="ZoomLabel" Text="—"
                            FontSize="11" Foreground="White" Width="48"
                            VerticalAlignment="Center" TextAlignment="Center"/>
-                <Slider Grid.Column="3" x:Name="ZoomSlider" Minimum="5" Maximum="500"
+                <Slider Grid.Column="3" x:Name="ZoomSlider" Minimum="5" Maximum="800"
                         StepFrequency="1" Value="100" VerticalAlignment="Center"
                         Height="28" MinHeight="0"
                         ValueChanged="ZoomSlider_ValueChanged"
