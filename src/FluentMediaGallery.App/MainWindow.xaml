@@ -223,12 +223,14 @@
                         Click="Refresh_Click"/>
             </Grid>
             <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" Margin="0,0,0,10">
-                <Button x:Name="ScanButton" Content="Indeksuj wybrany folder"
+                <Button x:Name="ScanButton" Content="Sprawdź nowe pliki"
                         Click="Scan_Click"/>
                 <Button x:Name="RatingButton" Content="Odczytaj klasyfikacje"
                         Click="ImportRatings_Click"/>
                 <Button x:Name="CancelButton" Content="Anuluj"
                         IsEnabled="False" Click="Cancel_Click"/>
+                <CheckBox x:Name="AutoIndexBox" Content="Autoindeks" IsChecked="True" Click="AutoIndex_Click" VerticalAlignment="Center"/>
+                <TextBlock x:Name="AutoIndexStatus" Text="Auto: aktywne" VerticalAlignment="Center" FontSize="11" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
             </StackPanel>
             <!-- Both views share lazy SQLite batches; no full library materialization at startup. -->
             <Grid Grid.Row="3" ColumnSpacing="5">

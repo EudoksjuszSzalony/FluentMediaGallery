@@ -36,7 +36,15 @@ public sealed record FavoriteWriteCandidate(long Id, string Path, bool Favorite)
 public sealed record RatingWriteResult(bool Success, int? PersistedRating, string? Error);
 public sealed record FavoriteUpdateResult(long MediaId, bool IsFavorite, bool StoredInFile, string? Error);
 
-public sealed record ScanResult(long SourceId, int Discovered, int Errors, bool Completed, bool Online);
+public sealed record ScanResult(long SourceId, int Discovered, int Errors, bool Completed, bool Online,
+    int Changed = 0, int Missing = 0, bool RequiresReconcile = false);
+
+public sealed record ScanSnapshotEntry(long Id, MediaKind Kind, long Size, long ModifiedTicks, long CreatedTicks, string Name)
+{
+    public bool Matches(MediaFile file) => Kind == file.Kind && Size == file.Size &&
+        ModifiedTicks == file.LastWriteUtcTicks && CreatedTicks == file.CreatedUtcTicks &&
+        string.Equals(Name, file.Name, StringComparison.Ordinal);
+}
 
 public static class FavoriteRatingPolicy
 {

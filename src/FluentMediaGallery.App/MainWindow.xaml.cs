@@ -18,6 +18,14 @@ public sealed partial class MainWindow : Window
 
     private readonly LibraryDatabase _database = new();
     private readonly DirectoryIndexer _indexer;
+    private readonly AutoLibraryMonitor _autoMonitor;
+    private readonly DispatcherQueueTimer _autoIndexTimer;
+    private Task<ScanResult?>? _autoCheckTask;
+    private CancellationTokenSource? _autoCheckCancellation;
+    private bool _manualScanActive;
+    private bool _autoRefreshPending;
+    private bool _autoTreePending;
+    private bool _autoTransition;
     private readonly RatingImportService _ratingImporter;
     private readonly FavoritesService _favorites;
     private readonly ObservableCollection<SourceRow> _sources = new();
@@ -82,9 +90,14 @@ public sealed partial class MainWindow : Window
             Microsoft.UI.ColorHelper.FromArgb(255, 65, 68, 74);
 
         _indexer = new DirectoryIndexer(_database);
+        _autoMonitor = new AutoLibraryMonitor(_indexer);
         _ratingImporter = new RatingImportService(_database, new ShellRatingReader());
         _favorites = new FavoritesService(_database, new ShellRatingReader(), new ShellRatingWriter());
         _uiDispatcher = DispatcherQueue.GetForCurrentThread();
+        _autoIndexTimer = _uiDispatcher.CreateTimer();
+        _autoIndexTimer.Interval = TimeSpan.FromSeconds(5);
+        _autoIndexTimer.IsRepeating = true;
+        _autoIndexTimer.Tick += async (_, _) => await AutoIndexTickAsync();
         _riverReflowTimer = _uiDispatcher.CreateTimer();
         _riverReflowTimer.Interval = TimeSpan.FromMilliseconds(150);
         _riverReflowTimer.IsRepeating = true;
@@ -103,11 +116,19 @@ public sealed partial class MainWindow : Window
             ++_folderTreeVersion;
             ++_timelineSeekVersion;
             _activeOperation?.Cancel();
+            _autoIndexTimer.Stop();
+            _autoCheckCancellation?.Cancel();
+            var running = _autoCheckTask;
+            _ = Task.Run(async () =>
+            {
+                try { if (running is not null) await running; } catch { }
+                _autoMonitor.Dispose();
+            });
             _dimensionProbeCancellation?.Cancel();
             foreach (var row in _rows) row.ReleaseThumbnail();
         };
 
-        // Startup uses only persisted SQLite. Never enumerate folders implicitly.
+        // Open persisted SQLite first; network discovery starts after the UI loads.
         _ = InitializeAsync();
     }
 
@@ -120,8 +141,9 @@ public sealed partial class MainWindow : Window
             await ReloadSourcesAsync();
             await LoadSavedViewAsync();
             await LoadPageAsync();
-            OperationStatus.Text = "Gotowe. Dodaj folder i uruchom indeksowanie, gdy zechcesz.";
-            // Resume only indexed metadata, never implicitly enumerate the NAS.
+            OperationStatus.Text = "Gotowe. Automatyczne wykrywanie zmian działa w tle."; 
+            if (AutoIndexBox.IsChecked == true) _autoIndexTimer.Start();
+            // Resume indexed ratings independently of automatic filesystem discovery.
             // A user cancellation stops this run; the next launch can resume.
             if (_isReady && _activeOperation is null && (await _database.GetRatingProgressAsync()).Pending > 0)
                 await RunRatingImportAsync(null);
@@ -423,11 +445,16 @@ public sealed partial class MainWindow : Window
             await OpenMediaAsync(row);
     }
 
-    private async Task LoadPageAsync(int? requestedOffset = null)
+    private async Task LoadPageAsync(int? requestedOffset = null, bool automatic = false)
     {
         if (!_isReady) return;
-        var context = requestedOffset.HasValue ? _appliedContext : CaptureContext();
+        var context = requestedOffset.HasValue || automatic ? _appliedContext : CaptureContext();
         if (context is null) return;
+        var oldOffset = CurrentGalleryScroll()?.VerticalOffset ?? 0;
+        var oldStart = _windowStartOffset;
+        var oldCount = _rows.Count;
+        var inputVersion = _scrollInputVersion;
+        var anchor = automatic && (oldStart > 0 || oldOffset > 4) ? CaptureScrollAnchor(oldOffset) : null;
         var version = ++_queryVersion;
         if (!requestedOffset.HasValue) ++_timelineSeekVersion;
         _riverReflowPending = false;
@@ -443,22 +470,40 @@ public sealed partial class MainWindow : Window
             // An explicit seek uses the count and date bounds already fetched
             // for this same filter. Avoid re-running full-library COUNT/MIN/MAX
             // before retrieving a distant 100-row SQLite page.
-            var count = requestedOffset.HasValue
+            var count = requestedOffset.HasValue && !automatic
                 ? _matchedCount
                 : await _database.CountFilteredAsync(context.SourceId, favorites, search,
                     folderPath: context.FolderPath);
-            var nextOffset = Math.Min(requestedOffset.GetValueOrDefault(), Math.Max(0, (int)count - 1));
+            var target = requestedOffset.GetValueOrDefault();
+            if (anchor is { } saved)
+            {
+                var position = await _database.GetOffsetForMediaIdAsync(saved.MediaId, favorites, search,
+                    context.SourceId, context.FolderPath, context.SortKey);
+                target = (int)Math.Clamp(position ?? oldStart, 0, int.MaxValue);
+            }
+            var nextOffset = Math.Min(target, Math.Max(0, (int)count - 1));
             nextOffset = Math.Max(0, (nextOffset / PageSize) * PageSize);
-            var items = await _database.GetPageAsync(nextOffset, PageSize,
+            var limit = automatic ? Math.Clamp(oldCount, PageSize, GalleryWindowPolicy.MaxRetainedMedia) : PageSize;
+            // Keep the window aligned to complete absolute pages after refresh.
+            limit = Math.Min(GalleryWindowPolicy.MaxRetainedMedia, ((limit + PageSize - 1) / PageSize) * PageSize);
+            var items = await _database.GetPageAsync(nextOffset, limit,
                 favorites, search, sourceId: context.SourceId,
                 folderPath: context.FolderPath, sortKey: context.SortKey);
             if (version != _queryVersion) return;
 
-            if (!requestedOffset.HasValue)
+            if (!requestedOffset.HasValue || automatic)
             {
                 var date = await _database.GetDateRangeAsync(context.SourceId, favorites,
                     search, context.FolderPath, context.SortKey.StartsWith("created", StringComparison.Ordinal));
                 if (version != _queryVersion) return;
+                if (automatic && (inputVersion != _scrollInputVersion ||
+                    Math.Abs((CurrentGalleryScroll()?.VerticalOffset ?? 0) - oldOffset) > 2 || _timelineDragging))
+                {
+                    _autoRefreshPending = true;
+                    _pagingBoundaryArmed = true;
+                    ScheduleDimensionProbe();
+                    return;
+                }
                 _timelineMinTicks = date.Minimum;
                 _timelineMaxTicks = date.Maximum;
             }
@@ -467,15 +512,27 @@ public sealed partial class MainWindow : Window
             _windowStartOffset = nextOffset;
             _currentPage = nextOffset / PageSize;
             _suppressScrollPaging = true;
-            foreach (var staleRow in _rows) staleRow.ReleaseThumbnail();
-            _rows.Clear();
-            foreach (var item in items) _rows.Add(new MediaRow(item));
+            if (automatic) ReconcileGalleryRows(items);
+            else
+            {
+                foreach (var staleRow in _rows) staleRow.ReleaseThumbnail();
+                _rows.Clear();
+                foreach (var item in items) _rows.Add(new MediaRow(item));
+            }
             UpdateGalleryProgress();
             ApplyLayoutMode();
             await RebuildRiverAsync();
             if (version != _queryVersion) return;
             GalleryLoadingOverlay.Visibility = Visibility.Collapsed;
-            ResetGalleryScroll();
+            if (anchor is not null)
+            {
+                await RestoreGalleryScrollAsync(anchor, 0, version);
+                if (version != _queryVersion) return;
+                _suppressScrollPaging = false;
+                _pagingBoundaryArmed = true;
+                UpdateTimelinePosition();
+            }
+            else ResetGalleryScroll();
             ScheduleDimensionProbe();
         }
         catch (Exception ex)
@@ -491,6 +548,40 @@ public sealed partial class MainWindow : Window
         finally
         {
             if (version == _queryVersion) _loadingPage = false;
+        }
+    }
+
+    private void ReconcileGalleryRows(IReadOnlyList<MediaEntry> items)
+    {
+        // Preserve decoded thumbnails for identical file versions after a watcher
+        // refresh. Only evicted or modified files receive new row instances.
+        var existing = _rows.GroupBy(row => row.Entry.Id).ToDictionary(group => group.Key, group => group.First());
+        var desired = new List<MediaRow>(items.Count);
+        foreach (var item in items)
+        {
+            if (existing.TryGetValue(item.Id, out var row) &&
+                row.Entry.Size == item.Size && row.Entry.LastWriteUtcTicks == item.LastWriteUtcTicks &&
+                row.Entry.Kind == item.Kind && row.Entry.FullPath == item.FullPath)
+            {
+                if (row.Entry != item) row.UpdateEntry(item);
+                desired.Add(row);
+            }
+            else desired.Add(new MediaRow(item));
+        }
+        var keep = desired.ToHashSet();
+        for (var index = _rows.Count - 1; index >= 0; index--)
+        {
+            if (keep.Contains(_rows[index])) continue;
+            var old = _rows[index];
+            _rows.RemoveAt(index);
+            old.ReleaseThumbnail();
+        }
+        for (var index = 0; index < desired.Count; index++)
+        {
+            if (index < _rows.Count && ReferenceEquals(_rows[index], desired[index])) continue;
+            var previous = _rows.IndexOf(desired[index]);
+            if (previous >= 0) _rows.Move(previous, index);
+            else _rows.Insert(index, desired[index]);
         }
     }
 
@@ -1290,7 +1381,11 @@ public sealed partial class MainWindow : Window
             return;
         }
         _registeringLocation = true;
-        try { await RegisterLocationCoreAsync(path); }
+        try
+        {
+            await PauseAutoCheckAsync();
+            await RegisterLocationCoreAsync(path);
+        }
         finally { _registeringLocation = false; }
     }
 
@@ -1308,7 +1403,7 @@ public sealed partial class MainWindow : Window
         OperationStatus.Text = registered.IsShortcut
             ? "Dodano skrót podfolderu bez ponownego indeksowania. Rozwiń źródło po lewej stronie."
             : registered.IsNew
-                ? "Lokalizacja dodana. Uruchom indeksowanie wybranego źródła."
+                ? "Lokalizacja dodana. Automatyczne indeksowanie ją wykryje; możesz też uruchomić skan ręcznie."
                 : "Ten folder jest już w bibliotece.";
     }
 
@@ -1582,9 +1677,116 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task PauseAutoCheckAsync()
+    {
+        var running = _autoCheckTask;
+        _autoCheckCancellation?.Cancel();
+        if (running is not null)
+            try { await running; } catch (OperationCanceledException) { } catch (Exception) { }
+    }
+
+    private async void AutoIndex_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isReady || _autoTransition) return;
+        _autoTransition = true;
+        AutoIndexBox.IsEnabled = false;
+        try
+        {
+            if (AutoIndexBox.IsChecked == true)
+            {
+                AutoIndexStatus.Text = "Auto: aktywne";
+                _autoIndexTimer.Start();
+            }
+            else
+            {
+                _autoIndexTimer.Stop();
+                await PauseAutoCheckAsync();
+                await Task.Run(_autoMonitor.Dispose);
+                if (_isReady) AutoIndexStatus.Text = "Auto: wyłączone";
+            }
+        }
+        finally
+        {
+            _autoTransition = false;
+            if (_isReady) AutoIndexBox.IsEnabled = true;
+        }
+    }
+
+    private async Task AutoIndexTickAsync()
+    {
+        if (!_isReady || _autoTransition || _manualScanActive || _registeringLocation ||
+            AutoIndexBox.IsChecked != true || _autoCheckTask is not null) return;
+
+        // Only refresh while the user is not scrolling; changes are already
+        // persisted independently of this UI notification.
+        if ((_autoRefreshPending || _autoTreePending) && !_loadingPage && !_loadingMore &&
+            !_suppressScrollPaging && !_timelineDragging && _openViewers.Count == 0 &&
+            Environment.TickCount64 - _lastGalleryMovement >= 1200)
+        {
+            var refresh = _autoRefreshPending;
+            var tree = _autoTreePending;
+            _autoRefreshPending = _autoTreePending = false;
+            _autoTransition = true;
+            AutoIndexBox.IsEnabled = false;
+            try
+            {
+                if (tree) await ReloadSourcesAsync();
+                if (refresh && _isReady) await LoadPageAsync(automatic: true);
+            }
+            catch (Exception ex)
+            {
+                if (_isReady) AutoIndexStatus.Text = "Auto: " + ex.Message;
+            }
+            finally
+            {
+                _autoTransition = false;
+                if (_isReady) AutoIndexBox.IsEnabled = true;
+            }
+        }
+        if (!_isReady || _manualScanActive || _registeringLocation || AutoIndexBox.IsChecked != true) return;
+
+        var sources = _sources.Select(row => row.Source).ToArray();
+        using var cts = new CancellationTokenSource();
+        _autoCheckCancellation = cts;
+        var task = Task.Run(() => _autoMonitor.CheckAsync(sources, cts.Token), cts.Token);
+        _autoCheckTask = task;
+        try
+        {
+            var result = await task;
+            if (!_isReady || cts.IsCancellationRequested || result is null) return;
+            if (result.Changed > 0 || result.Missing > 0)
+            {
+                _autoTreePending = true;
+                if (_appliedContext?.SourceId is null || _appliedContext.SourceId == result.SourceId)
+                    _autoRefreshPending = true;
+                AutoIndexStatus.Text = $"Auto: +/zm. {result.Changed:N0}, brak {result.Missing:N0}";
+            }
+            else
+            {
+                var old = sources.FirstOrDefault(source => source.Id == result.SourceId);
+                if (old is not null && old.IsOnline != result.Online) _autoTreePending = true;
+                AutoIndexStatus.Text = !result.Online ? "Auto: offline, ponowię" :
+                    result.RequiresReconcile || !result.Completed ? "Auto: oczekuje na kontrolę" : "Auto: aktualne";
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (_isReady) AutoIndexStatus.Text = "Auto: ponowię (" + ex.Message + ")";
+        }
+        finally
+        {
+            if (ReferenceEquals(_autoCheckTask, task))
+            {
+                _autoCheckTask = null;
+                _autoCheckCancellation = null;
+            }
+        }
+    }
+
     private async void Scan_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isReady || _activeOperation is not null || _registeringLocation) return;
+        if (!_isReady || _activeOperation is not null || _registeringLocation || _manualScanActive) return;
         var source = _sources.FirstOrDefault(s => s.Source.Id == _selectedSourceId)?.Source;
         if (source is null)
         {
@@ -1593,47 +1795,41 @@ public sealed partial class MainWindow : Window
         }
 
         using var cts = new CancellationTokenSource();
+        _manualScanActive = true;
         SetOperation(cts, true);
-        OperationStatus.Text = "Trwa indeksowanie: " + source.Root;
+        OperationStatus.Text = "Sprawdzanie zmian: " + source.Root;
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            await PauseAutoCheckAsync();
+            cts.Token.ThrowIfCancellationRequested();
             bool scanning = true;
             var progress = new Progress<int>(n =>
             {
                 if (_isReady && scanning && ReferenceEquals(_activeOperation, cts) && !cts.IsCancellationRequested)
-                    OperationStatus.Text = $"Indeksowanie: {n:N0} plików · {source.Root}";
+                    OperationStatus.Text = $"Sprawdzono {n:N0} plików · {n / Math.Max(1, stopwatch.Elapsed.TotalSeconds):N0}/s · {source.Root}";
             });
             ScanResult result;
             try { result = await Task.Run(() => _indexer.ScanAsync(source, progress, cts.Token), cts.Token); }
             finally { scanning = false; }
             if (!_isReady) return;
-            OperationStatus.Text = result.Completed
-                ? $"Zindeksowano {result.Discovered:N0} plików. Trwa odczyt klasyfikacji..."
-                : $"Niepełny skan / niedostępne źródło. Zachowano indeks. Błędy: {result.Errors}.";
+            _autoMonitor.MarkManualScan(result);
+            OperationStatus.Text = $"Sprawdzono {result.Discovered:N0} · nowych/zmienionych {result.Changed:N0} · brak {result.Missing:N0} · {stopwatch.Elapsed.TotalSeconds:F1} s" +
+                (result.Completed ? ". Klasyfikacje można odczytać osobno." : $" · niepełny skan ({result.Errors} błędów), indeks zachowany.");
             await ReloadSourcesAsync();
             await LoadPageAsync();
-
-            // Even a partial whole-drive scan can discover many accessible media files.
-            // Import their ratings while preserving all unseen entries.
-            if (result.Online && (result.Completed || result.Discovered > 0))
-            {
-                var imported = await ImportRatingsWithProgressAsync(source.Id, cts);
-                OperationStatus.Text = (result.Completed ? $"Zindeksowano {result.Discovered:N0} plików. " :
-                    $"Niepełny skan ({result.Errors} błędów); zachowano indeks. ") + RatingImportSummary(imported);
-                await LoadPageAsync();
-            }
         }
         catch (OperationCanceledException)
         {
-            OperationStatus.Text = "Anulowano indeksowanie lub odczyt klasyfikacji. Zapisane wpisy pozostają w SQLite.";
-            await LoadPageAsync();
+            if (_isReady) OperationStatus.Text = "Anulowano. Zapisane wpisy pozostają w SQLite.";
         }
         catch (Exception ex)
         {
-            OperationStatus.Text = "Błąd indeksowania (bez czyszczenia katalogu): " + ex.Message;
+            if (_isReady) OperationStatus.Text = "Błąd indeksowania (bez czyszczenia katalogu): " + ex.Message;
         }
         finally
         {
+            _manualScanActive = false;
             SetOperation(cts, false);
         }
     }

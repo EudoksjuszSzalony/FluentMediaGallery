@@ -2,7 +2,51 @@ namespace FluentMediaGallery.Core;
 
 public sealed class DirectoryIndexer(LibraryDatabase database)
 {
-    // One source is scanned at a time by its caller. UI must call this on a background task.
+    private const int BatchSize = 1024;
+    private static readonly EnumerationOptions Enumeration = new()
+    {
+        RecurseSubdirectories = false, IgnoreInaccessible = false,
+        AttributesToSkip = 0, BufferSize = 64 * 1024
+    };
+
+    private static readonly string[] ExcludedVolumeFolders = ["$RECYCLE.BIN", "System Volume Information"];
+    private static readonly string AppData = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FluentMediaGallery");
+
+    internal static bool IsExcluded(string path, string root)
+    {
+        if (path.Equals(AppData, StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(AppData + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var volumeRoot = Path.GetPathRoot(root);
+        if (volumeRoot is null) return false;
+        // Match descendants too, so a watcher over an entire drive never
+        // reacts to its recycle bin or our own thumbnail-cache churn.
+        foreach (var name in ExcludedVolumeFolders)
+        {
+            var excluded = Path.Combine(volumeRoot, name);
+            if (path.Equals(excluded, StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith(excluded + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsWithinSource(string path, string root)
+    {
+        var relative = Path.GetRelativePath(root, path);
+        return !Path.IsPathRooted(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+    }
+
+    private static MediaFile? ToMedia(FileInfo info)
+    {
+        var kind = MediaFormats.Identify(info.Name);
+        return kind.HasValue ? new MediaFile(info.FullName, info.Name, kind.Value,
+            info.Length, info.LastWriteTimeUtc.Ticks, info.CreationTimeUtc.Ticks) : null;
+    }
+
+    // One source traversal at a time by the caller. Always run on a worker.
     public async Task<ScanResult> ScanAsync(LibrarySource source, IProgress<int>? progress = null,
         CancellationToken ct = default)
     {
@@ -12,83 +56,121 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
             return new ScanResult(source.Id, 0, 0, false, false);
         }
 
+        // Reading the existing index once avoids 183k individual DB queries
+        // and writes. Remove observed paths from the snapshot as we enumerate.
+        var unseen = await database.GetActiveScanSnapshotAsync(source.Id, ct);
         var generation = DateTime.UtcNow.Ticks;
-        var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "FluentMediaGallery");
-        var volumeRoot = Path.GetPathRoot(source.Root);
-        bool IsExcludedDirectory(string path)
-        {
-            // Generated thumbnails must never become media in their own catalogue.
-            if (path.Equals(appData, StringComparison.OrdinalIgnoreCase)) return true;
-            if (volumeRoot is null || !string.Equals(
-                Path.GetDirectoryName(path)?.TrimEnd(Path.DirectorySeparatorChar),
-                volumeRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) return false;
-            var name = Path.GetFileName(path);
-            return name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase);
-        }
-        var queue = new Stack<string>();
-        queue.Push(source.Root);
-        var batch = new List<MediaFile>(512);
-        var scanned = 0;
-        var errors = 0;
-        await database.SetSourceStateAsync(source.Id, true, null, false, ct);
-
-        while (queue.Count > 0)
-        {
-            ct.ThrowIfCancellationRequested();
-            var directory = queue.Pop();
-            try
-            {
-                foreach (var item in Directory.EnumerateFileSystemEntries(directory))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    try
-                    {
-                        if (IsExcludedDirectory(item)) continue;
-                        var attrs = File.GetAttributes(item);
-                        if ((attrs & FileAttributes.ReparsePoint) != 0) continue; // avoid symlink loops
-                        if ((attrs & FileAttributes.Directory) != 0)
-                        {
-                            queue.Push(item);
-                            continue;
-                        }
-                        var kind = MediaFormats.Identify(item);
-                        if (!kind.HasValue) continue;
-                        var info = new FileInfo(item);
-                        batch.Add(new MediaFile(item, info.Name, kind.Value, info.Length, info.LastWriteTimeUtc.Ticks,
-                            info.CreationTimeUtc.Ticks));
-                        scanned++;
-                        if (batch.Count >= 512)
-                        {
-                            await database.UpsertBatchAsync(source.Id, generation, batch, ct);
-                            batch.Clear();
-                            progress?.Report(scanned);
-                        }
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (IOException) { errors++; }
-                    catch (UnauthorizedAccessException) { errors++; }
-                }
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (IOException) { errors++; }
-            catch (UnauthorizedAccessException) { errors++; }
-        }
-
-        if (batch.Count > 0) await database.UpsertBatchAsync(source.Id, generation, batch, ct);
+        var state = new Traversal(source, generation, database, unseen, progress, ct);
+        await state.WalkAsync(source.Root);
+        await state.FlushAsync();
         ct.ThrowIfCancellationRequested();
 
-        // A share can disappear after enumeration yielded its final entry.
-        // Recheck the root before treating unseen files as deleted.
         var online = Directory.Exists(source.Root);
-        var completed = errors == 0 && online;
-        if (completed) await database.MarkUnseenAsMissingAsync(source.Id, generation, ct);
+        var completed = state.Errors == 0 && online;
+        var missing = completed
+            ? await database.MarkMissingIdsAsync(source.Id, unseen.Values.Select(item => item.Id), ct) : 0;
         var errorText = !online ? "Source became unavailable; index preserved."
-            : errors == 0 ? null : "Encountered " + errors + " filesystem errors; no deletions reconciled.";
+            : state.Errors == 0 ? null : "Encountered " + state.Errors + " filesystem errors; no deletions reconciled.";
         await database.SetSourceStateAsync(source.Id, online, errorText, completed, ct);
-        progress?.Report(scanned);
-        return new ScanResult(source.Id, scanned, errors, completed, online);
+        progress?.Report(state.Scanned);
+        return new ScanResult(source.Id, state.Scanned, state.Errors, completed, online, state.Changed, missing);
+    }
+
+    // Only positive discoveries. Deleted paths and lost notifications are
+    // reconciled by a later complete scan, never by File.Exists alone.
+    public async Task<ScanResult> ScanChangesAsync(LibrarySource source, IReadOnlyList<string> paths,
+        CancellationToken ct = default)
+    {
+        var state = new Traversal(source, DateTime.UtcNow.Ticks, database, null, null, ct);
+        foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (!IsWithinSource(path, source.Root) || IsExcluded(path, source.Root)) continue;
+                // Do not follow reparse points, even when the path came from a watcher.
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                var parent = Path.GetDirectoryName(path);
+                while (parent is not null && IsWithinSource(parent, source.Root) &&
+                    !string.Equals(Path.TrimEndingDirectorySeparator(parent),
+                        Path.TrimEndingDirectorySeparator(source.Root), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsExcluded(parent, source.Root) ||
+                        (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0) break;
+                    parent = Path.GetDirectoryName(parent);
+                }
+                if (parent is null || !string.Equals(Path.TrimEndingDirectorySeparator(parent),
+                    Path.TrimEndingDirectorySeparator(source.Root), StringComparison.OrdinalIgnoreCase)) continue;
+                if ((attrs & FileAttributes.Directory) != 0)
+                    await state.WalkAsync(path);
+                else if (ToMedia(new FileInfo(path)) is { } media)
+                    await state.ObserveAsync(media);
+            }
+            catch (IOException) { state.Errors++; }
+            catch (UnauthorizedAccessException) { state.Errors++; }
+        }
+        await state.FlushAsync();
+        return new ScanResult(source.Id, state.Scanned, state.Errors, state.Errors == 0,
+            true, state.Changed, 0, state.Errors != 0);
+    }
+
+    private sealed class Traversal(LibrarySource source, long generation, LibraryDatabase database,
+        Dictionary<string, ScanSnapshotEntry>? unseen, IProgress<int>? progress, CancellationToken ct)
+    {
+        private readonly List<MediaFile> _batch = new(BatchSize);
+        public int Scanned { get; private set; }
+        public int Changed { get; private set; }
+        public int Errors { get; set; }
+
+        public async Task ObserveAsync(MediaFile file)
+        {
+            Scanned++;
+            if (unseen is null || !unseen.Remove(file.FullPath, out var previous) || !previous.Matches(file))
+            {
+                _batch.Add(file);
+                if (_batch.Count >= BatchSize) await FlushAsync();
+            }
+            if (Scanned % BatchSize == 0) progress?.Report(Scanned);
+        }
+
+        public async Task FlushAsync()
+        {
+            if (_batch.Count == 0) return;
+            Changed += await database.UpsertBatchAsync(source.Id, generation, _batch, ct, changedOnly: true);
+            _batch.Clear();
+        }
+
+        public async Task WalkAsync(string root)
+        {
+            var queue = new Stack<string>();
+            queue.Push(root);
+            while (queue.TryPop(out var directory))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    // Windows directory enumeration already carries attributes,
+                    // size and timestamps. Do not query each path again via SMB.
+                    foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos("*", Enumeration))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        try
+                        {
+                            if (IsExcluded(entry.FullName, source.Root) ||
+                                (entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            if (entry is DirectoryInfo)
+                                queue.Push(entry.FullName);
+                            else if (entry is FileInfo info && ToMedia(info) is { } file)
+                                await ObserveAsync(file);
+                        }
+                        catch (IOException) { Errors++; }
+                        catch (UnauthorizedAccessException) { Errors++; }
+                    }
+                }
+                catch (IOException) { Errors++; }
+                catch (UnauthorizedAccessException) { Errors++; }
+            }
+        }
     }
 }
-

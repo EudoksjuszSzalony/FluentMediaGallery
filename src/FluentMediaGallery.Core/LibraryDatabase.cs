@@ -346,9 +346,9 @@ public sealed class LibraryDatabase
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task UpsertBatchAsync(long sourceId, long generation, IReadOnlyList<MediaFile> files, CancellationToken ct = default)
+    public async Task<int> UpsertBatchAsync(long sourceId, long generation, IReadOnlyList<MediaFile> files, CancellationToken ct = default, bool changedOnly = false)
     {
-        if (files.Count == 0) return;
+        if (files.Count == 0) return 0;
         await using var connection = await OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
         using var cmd = connection.CreateCommand();
@@ -372,8 +372,13 @@ public sealed class LibraryDatabase
                 pixel_height=CASE WHEN media.size=excluded.size AND media.modified_ticks=excluded.modified_ticks
                     THEN media.pixel_height ELSE 0 END,
                 seen_generation=excluded.seen_generation,
-                missing=0;
-            """;
+                missing=0
+            """ + (changedOnly ? """
+                 WHERE media.source_id<>excluded.source_id OR media.missing<>0
+                    OR media.file_name<>excluded.file_name OR media.kind<>excluded.kind
+                    OR media.size<>excluded.size OR media.modified_ticks<>excluded.modified_ticks
+                    OR media.created_ticks<>excluded.created_ticks
+                """ : "") + ";";
         var source = cmd.Parameters.Add("$source", SqliteType.Integer);
         var path = cmd.Parameters.Add("$path", SqliteType.Text);
         var name = cmd.Parameters.Add("$name", SqliteType.Text);
@@ -383,6 +388,7 @@ public sealed class LibraryDatabase
         var created = cmd.Parameters.Add("$created", SqliteType.Integer);
         var gen = cmd.Parameters.Add("$gen", SqliteType.Integer);
         cmd.Prepare();
+        var changed = 0;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -394,9 +400,54 @@ public sealed class LibraryDatabase
             ticks.Value = file.LastWriteUtcTicks;
             created.Value = file.CreatedUtcTicks;
             gen.Value = generation;
-            await cmd.ExecuteNonQueryAsync(ct);
+            changed += await cmd.ExecuteNonQueryAsync(ct);
         }
         await transaction.CommitAsync(ct);
+        return changed;
+    }
+
+    /// <summary>One read transaction for a source, rather than a lookup per SMB file.</summary>
+    public async Task<Dictionary<string, ScanSnapshotEntry>> GetActiveScanSnapshotAsync(long sourceId, CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, ScanSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT path,id,kind,size,modified_ticks,created_ticks,file_name FROM media WHERE source_id=$source AND missing=0;";
+        cmd.Parameters.AddWithValue("$source", sourceId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            ct.ThrowIfCancellationRequested();
+            result[reader.GetString(0)] = new ScanSnapshotEntry(reader.GetInt64(1), (MediaKind)reader.GetInt32(2),
+                reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetString(6));
+        }
+        return result;
+    }
+
+    // Only the IDs in the initial active snapshot that a complete scan never saw.
+    // Atomic reconciliation; a canceled transaction never commits missing flags.
+    public async Task<int> MarkMissingIdsAsync(long sourceId, IEnumerable<long> ids, CancellationToken ct = default)
+    {
+        var missing = ids.ToArray();
+        if (missing.Length == 0) return 0;
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        var changed = 0;
+        foreach (var chunk in missing.Chunk(500))
+        {
+            ct.ThrowIfCancellationRequested();
+            using var cmd = connection.CreateCommand();
+            cmd.Transaction = (SqliteTransaction)transaction;
+            cmd.Parameters.AddWithValue("$source", sourceId);
+            var parameters = chunk.Select((id, i) => "$id" + i).ToArray();
+            for (var i = 0; i < chunk.Length; i++) cmd.Parameters.AddWithValue(parameters[i], chunk[i]);
+            cmd.CommandText = "UPDATE media SET missing=1 WHERE source_id=$source AND missing=0 AND id IN (" +
+                string.Join(",", parameters) + ");";
+            changed += await cmd.ExecuteNonQueryAsync(ct);
+        }
+        ct.ThrowIfCancellationRequested();
+        await transaction.CommitAsync(ct);
+        return changed;
     }
 
     // ONLY invoke after a fully successful traversal; never after cancellation, offline, or permission errors.

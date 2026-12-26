@@ -141,6 +141,36 @@ try
     var scanner = new DirectoryIndexer(database);
     var scan = await scanner.ScanAsync(source);
     Check(scan.Completed && scan.Discovered == 2, "initial scan stores photo and video");
+    Check(scan.Changed == 2 && scan.Missing == 0, "initial scan inserts only discovered media");
+    var unchanged = await scanner.ScanAsync(source);
+    Check(unchanged.Completed && unchanged.Discovered == 2 && unchanged.Changed == 0 && unchanged.Missing == 0,
+        "unchanged full scan performs no media writes");
+    var incoming = Path.Combine(root, "MonitorFixture");
+    Directory.CreateDirectory(incoming);
+    var incomingFile = Path.Combine(incoming, "new.jpg");
+    await File.WriteAllBytesAsync(incomingFile, new byte[] { 1, 2, 3 });
+    var targeted = await scanner.ScanChangesAsync(source, new[] { incoming, incomingFile });
+    Check(targeted.Changed == 1 && await database.CountMediaAsync() == 3,
+        "targeted directory/file notifications discover new media without duplicates");
+    Check((await scanner.ScanChangesAsync(source, new[] { incomingFile })).Changed == 0,
+        "duplicate watcher notification does not rewrite an unchanged row");
+    await File.AppendAllTextAsync(incomingFile, "changed");
+    Check((await scanner.ScanChangesAsync(source, new[] { incomingFile })).Changed == 1,
+        "targeted scan updates changed file metadata");
+    File.Delete(incomingFile);
+    var vanished = await scanner.ScanChangesAsync(source, new[] { incomingFile });
+    Check(vanished.RequiresReconcile && await database.CountMediaAsync() == 3,
+        "missing event path does not immediately mark media missing");
+    var reconciled = await scanner.ScanAsync(source);
+    Check(reconciled.Completed && reconciled.Missing == 1 && await database.CountMediaAsync() == 2,
+        "complete traversal reconciles only the unseen active record");
+    Directory.Delete(incoming);
+    using (var monitor = new AutoLibraryMonitor(scanner))
+    {
+        var startup = await monitor.CheckAsync(new[] { source }, CancellationToken.None);
+        Check(startup is { Completed: true, Changed: 0 },
+            "monitor performs a safe startup reconciliation for registered sources");
+    }
     Check(await database.CountMediaAsync() == 2, "two indexed media");
     var range = await database.GetDateRangeAsync(sourceId: source.Id);
     Check(range.Maximum >= range.Minimum && range.Maximum > 0,
