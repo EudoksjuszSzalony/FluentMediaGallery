@@ -145,11 +145,11 @@ try
     var unchanged = await scanner.ScanAsync(source);
     Check(unchanged.Completed && unchanged.Discovered == 2 && unchanged.Changed == 0 && unchanged.Missing == 0,
         "unchanged full scan performs no media writes");
-    var incoming = Path.Combine(root, "MonitorFixture");
-    Directory.CreateDirectory(incoming);
-    var incomingFile = Path.Combine(incoming, "new.jpg");
+    var monitorFixtureDirectory = Path.Combine(root, "MonitorFixture");
+    Directory.CreateDirectory(monitorFixtureDirectory);
+    var incomingFile = Path.Combine(monitorFixtureDirectory, "new.jpg");
     await File.WriteAllBytesAsync(incomingFile, new byte[] { 1, 2, 3 });
-    var targeted = await scanner.ScanChangesAsync(source, new[] { incoming, incomingFile });
+    var targeted = await scanner.ScanChangesAsync(source, new[] { monitorFixtureDirectory, incomingFile });
     Check(targeted.Changed == 1 && await database.CountMediaAsync() == 3,
         "targeted directory/file notifications discover new media without duplicates");
     Check((await scanner.ScanChangesAsync(source, new[] { incomingFile })).Changed == 0,
@@ -164,7 +164,7 @@ try
     var reconciled = await scanner.ScanAsync(source);
     Check(reconciled.Completed && reconciled.Missing == 1 && await database.CountMediaAsync() == 2,
         "complete traversal reconciles only the unseen active record");
-    Directory.Delete(incoming);
+    Directory.Delete(monitorFixtureDirectory);
     using (var monitor = new AutoLibraryMonitor(scanner))
     {
         var startup = await monitor.CheckAsync(new[] { source }, CancellationToken.None);
