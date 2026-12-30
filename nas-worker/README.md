@@ -46,6 +46,36 @@ in worker.json. Do not monitor overlapping roots.
    to the client LAN/VPN. The bearer token is not encryption. Do not expose port
    8766 directly to the Internet.
 
+
+### Two separate media roots (optional)
+
+Use `compose.two-roots.yaml` alongside the original Compose file and copy
+`worker.two-roots.example.json` as the starting configuration. Set
+`FMG_MEDIA_PATH` and `FMG_MEDIA_PATH_2` to the two real host directories;
+the container sees them as /media and /media-2 respectively. Replace both
+marker placeholders with independently generated values. The IDs important
+and downloads are example stable client mapping keys. Keep actual host paths,
+UNC mappings, UID/GID and secrets in local configuration, outside Git.
+For this deployment use both Compose files for every lifecycle command:
+
+```sh
+docker compose -f compose.yaml -f compose.two-roots.yaml config --quiet
+docker compose -f compose.yaml -f compose.two-roots.yaml up -d --build
+docker compose -f compose.yaml -f compose.two-roots.yaml logs -f fmg-worker
+```
+
+On TrueNAS create a dedicated local service user and primary group via
+Credentials > Users. Do not grant SMB, SSH, shell, TrueNAS administration
+or sudo access. Use its actual numeric UID/GID in Compose. Ensure an
+account can traverse parent directories and read/list only the selected
+media subtrees; use filesystem ACLs (not SMB share permissions).
+Do not reset or recursively replace existing ACLs/ownership on a shared
+parent dataset. Check the actual ACL type and permissions before applying
+a narrow grant. Keep configuration read-only inside the container; state
+and backups must be writable. The media mounts are separately read-only.
+Check that actual roots are mounted, not empty mountpoint directories,
+before creating root markers.
+
 ## Synchronization and recovery
 
 On start and periodically (default 30 minutes), the worker scans locally using

@@ -1,0 +1,16 @@
+{
+  "roots": [
+    {
+      "id": "important",
+      "path": "/media",
+      "marker": "replace-with-unique-root-id-1"
+    },
+    {
+      "id": "downloads",
+      "path": "/media-2",
+      "marker": "replace-with-unique-root-id-2"
+    }
+  ],
+  "reconcile_seconds": 1800,
+  "backup_seconds": 86400
+}

@@ -1,0 +1,11 @@
+# Optional second explicitly selected, read-only media root.
+# Usage: docker compose -f compose.yaml -f compose.two-roots.yaml ...
+services:
+  fmg-worker:
+    volumes:
+      - type: bind
+        source: ${FMG_MEDIA_PATH_2:?set exact second TrueNAS media path}
+        target: /media-2
+        read_only: true
+        bind:
+          create_host_path: false
