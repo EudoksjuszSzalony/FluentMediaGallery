@@ -65,6 +65,41 @@ Check(Math.Abs(variedSlots[0].Width / RiverRowPolicy.Height - 9d / 16) < 0.00001
       variedSlots[3].Width == 1000,
     "river respects portrait, square, landscape and fits extreme panoramas");
 
+// Calendar rail follows the actual visible date, preserves zoom between scrolls,
+ // and clamps to the indexed range at either end.
+var railToday = new DateTime(2026, 12, 30, 0, 0, 0, DateTimeKind.Utc).Ticks;
+var railOldest = railToday - TimeSpan.FromDays(1000).Ticks;
+var rail = DateRailPolicy.Follow(railOldest, railToday, railToday, DateRailPolicy.DefaultZoom);
+Check(rail.Maximum == railToday && rail.Maximum - rail.Minimum == TimeSpan.FromDays(90).Ticks,
+    "date rail initially shows the newest 90 days");
+Check(DateRailPolicy.Follow(railOldest, railToday, railToday - TimeSpan.FromDays(1).Ticks,
+    DateRailPolicy.DefaultZoom, rail.Minimum, rail.Maximum) == rail,
+    "date rail remains stable while the visible media is in range");
+var earlierRail = DateRailPolicy.Follow(railOldest, railToday, railOldest,
+    DateRailPolicy.DefaultZoom, rail.Minimum, rail.Maximum);
+Check(earlierRail.Minimum == railOldest && earlierRail.Maximum > railOldest,
+    "date rail follows a visible date outside the zoomed window");
+Check(DateRailPolicy.Follow(railOldest, railToday, railToday, DateRailPolicy.Days.Length - 1) == (railOldest, railToday),
+    "date rail full zoom covers all indexed dates");
+
+using (var firstPriority = ForegroundMediaPriority.Enter())
+{
+    using var secondPriority = ForegroundMediaPriority.Enter();
+    var pendingBackground = ForegroundMediaPriority.WaitAsync();
+    Check(!pendingBackground.IsCompleted && ForegroundMediaPriority.IsActive,
+        "foreground viewer pauses new background IO");
+    firstPriority.Dispose();
+    Check(!pendingBackground.IsCompleted, "second viewer retains priority after first closes");
+    using var priorityCancel = new CancellationTokenSource();
+    var cancelledWait = ForegroundMediaPriority.WaitAsync(priorityCancel.Token);
+    priorityCancel.Cancel();
+    try { await cancelledWait; throw new InvalidOperationException("FAIL: priority wait cancellation"); }
+    catch (OperationCanceledException) { }
+    secondPriority.Dispose();
+    await pendingBackground.WaitAsync(TimeSpan.FromSeconds(2));
+    Check(!ForegroundMediaPriority.IsActive, "background IO resumes after final viewer closes");
+}
+
 var temp = Path.Combine(Path.GetTempPath(), "FluentMediaGallery-Smoke-" + Guid.NewGuid().ToString("N"));
 var root = Path.Combine(temp, "Media");
 Directory.CreateDirectory(root);

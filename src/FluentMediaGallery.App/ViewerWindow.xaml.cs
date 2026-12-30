@@ -150,6 +150,7 @@ public sealed partial class ViewerWindow : Window
             new PointerEventHandler(PhotoPan_Canceled), true);
         FullImage.AddHandler(UIElement.PointerCaptureLostEvent,
             new PointerEventHandler(PhotoPan_Canceled), true);
+        var priority = ForegroundMediaPriority.Enter();
         this.Closed += (_, _) =>
         {
             ++_loadVersion;
@@ -159,7 +160,11 @@ public sealed partial class ViewerWindow : Window
                 EndPhotoPan();
                 foreach (var row in _currentPage) row.ReleaseThumbnail();
             }
-            finally { CloseVideo(); }
+            finally
+            {
+                try { CloseVideo(); }
+                finally { priority.Dispose(); }
+            }
         };
     }
 
@@ -1234,7 +1239,7 @@ public sealed partial class ViewerWindow : Window
         ListViewBase sender, ContainerContentChangingEventArgs e)
     {
         if (!e.InRecycleQueue && e.Item is MediaRow row)
-            row.EnsureThumbnail(_thumbnailCache, _dispatcher);
+            row.EnsureThumbnail(_thumbnailCache, _dispatcher, foreground: true);
     }
 
     private async void Favorite_Click(object sender, RoutedEventArgs e) => await ToggleFavoriteAsync();

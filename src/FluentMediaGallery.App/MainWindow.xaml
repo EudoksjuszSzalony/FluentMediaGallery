@@ -392,20 +392,24 @@
             <!-- One Photos-style date rail; the inner list's OS scrollbar is hidden.
                  Drag/click this track for calendar seek, not for scroll position guesswork. -->
             <Grid Grid.Column="1" x:Name="TimelineTrack" Background="Transparent"
+                  PointerEntered="TimelineTrack_PointerEntered"
+                  PointerExited="TimelineTrack_PointerExited"
+                  PointerWheelChanged="TimelineTrack_PointerWheelChanged"
                   PointerPressed="TimelineTrack_PointerPressed"
                   PointerMoved="TimelineTrack_PointerMoved"
                   PointerReleased="TimelineTrack_PointerReleased"
                   PointerCaptureLost="TimelineTrack_PointerCaptureLost"
-                  SizeChanged="TimelineTrack_SizeChanged"
-                  ToolTipService.ToolTip="Przeciągnij kreskę, aby przejść do daty">
+                  SizeChanged="TimelineTrack_SizeChanged">
+                <TextBlock x:Name="TimelineRange" Text="90 d" FontSize="10" VerticalAlignment="Top"
+                           HorizontalAlignment="Center" ToolTipService.ToolTip="Ctrl+kółko: zmiana zakresu dat. Kółko: jeden wiersz."/>
                 <Canvas x:Name="TimelineMarks" IsHitTestVisible="False"/>
                 <Canvas IsHitTestVisible="False">
                     <Border x:Name="TimelineThumb" Width="29" Height="3"
                             CornerRadius="1.5" Background="#79D8FF"
-                            Canvas.Left="30" Canvas.Top="12"/>
+                            Canvas.Left="30" Canvas.Top="30"/>
                     <Border x:Name="TimelineBubble" Background="#34383E"
                             CornerRadius="3" Padding="4,3" Visibility="Collapsed"
-                            Canvas.Left="-37" Canvas.Top="12">
+                            Canvas.Left="-68" Canvas.Top="30">
                         <TextBlock x:Name="TimelineValue" Text="—" FontSize="10"
                                    Foreground="White" TextAlignment="Center"
                                    MaxWidth="85" TextWrapping="Wrap"/>
@@ -417,6 +421,8 @@
                        FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
             <StackPanel Grid.Row="5" Spacing="4" Margin="0,14,0,3">
                 <ProgressBar x:Name="ScanProgress" IsIndeterminate="False" Value="0" Maximum="100"/>
+                <TextBlock x:Name="ForegroundPriorityStatus" Text="Podgląd ma priorytet · nowe odczyty w tle wstrzymane" Visibility="Collapsed"
+                           FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 <TextBlock x:Name="AutoScanDetail" Text="Autoindeks: oczekuje" TextTrimming="CharacterEllipsis" FontSize="12"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 <TextBlock x:Name="RatingPathStatus" Text="" TextTrimming="CharacterEllipsis" FontSize="11"

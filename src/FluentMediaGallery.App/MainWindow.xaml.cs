@@ -61,6 +61,12 @@ public sealed partial class MainWindow : Window
     private bool _resizingSidebar;
     private bool _timelineDragging;
     private double _timelineDragFraction;
+    private long _railMinTicks, _railMaxTicks;
+    private int _railZoom = DateRailPolicy.DefaultZoom;
+    private bool _railWheelBusy;
+    private int _railWheelSteps;
+    private bool _railHovering;
+    private double _railHoverFraction;
     private int _timelineSeekVersion;
     private bool _pagingBoundaryArmed = true;
     private CancellationTokenSource? _dimensionProbeCancellation;
@@ -486,7 +492,8 @@ public sealed partial class MainWindow : Window
             }
             var nextOffset = Math.Min(target, Math.Max(0, (int)count - 1));
             nextOffset = Math.Max(0, (nextOffset / PageSize) * PageSize);
-            var limit = automatic ? Math.Clamp(oldCount, PageSize, GalleryWindowPolicy.MaxRetainedMedia) : PageSize;
+            var limit = automatic ? Math.Clamp(oldCount, PageSize, GalleryWindowPolicy.MaxRetainedMedia) :
+                requestedOffset.HasValue ? PageSize * 2 : PageSize;
             // Keep the window aligned to complete absolute pages after refresh.
             limit = Math.Min(GalleryWindowPolicy.MaxRetainedMedia, ((limit + PageSize - 1) / PageSize) * PageSize);
             var items = await _database.GetPageAsync(nextOffset, limit,
@@ -509,6 +516,7 @@ public sealed partial class MainWindow : Window
                 }
                 _timelineMinTicks = date.Minimum;
                 _timelineMaxTicks = date.Maximum;
+                if (!automatic) _railMinTicks = _railMaxTicks = 0;
             }
             _matchedCount = count;
             _appliedContext = context;
@@ -527,9 +535,12 @@ public sealed partial class MainWindow : Window
             await RebuildRiverAsync();
             if (version != _queryVersion) return;
             GalleryLoadingOverlay.Visibility = Visibility.Collapsed;
-            if (anchor is not null)
+            var seekAnchor = requestedOffset.HasValue && _rows.Count > 0
+                ? new ScrollAnchor(_rows[Math.Clamp(target - nextOffset, 0, _rows.Count - 1)].Entry.Id, 0) : (ScrollAnchor?)null;
+            if (anchor is not null || seekAnchor is not null)
             {
-                await RestoreGalleryScrollAsync(anchor, 0, version);
+                var resolved = anchor ?? seekAnchor;
+                await RestoreGalleryScrollAsync(resolved, ResolveScrollAnchor(resolved) ?? 0, version);
                 if (version != _queryVersion) return;
                 _suppressScrollPaging = false;
                 _pagingBoundaryArmed = true;
@@ -603,30 +614,49 @@ public sealed partial class MainWindow : Window
         _sortKey.StartsWith("modified", StringComparison.Ordinal) ||
         _sortKey.StartsWith("created", StringComparison.Ordinal);
 
+    private long VisibleDateTicks()
+    {
+        if (_rows.Count == 0) return _timelineMaxTicks;
+        var index = -1;
+        if (CurrentGalleryScroll() is { } scroll && CaptureRealizedAnchor(scroll) is { } actual)
+            index = _rows.ToList().FindIndex(r => r.Entry.Id == actual.MediaId);
+        if (index < 0) index = EstimateVisibleMediaIndex();
+        var entry = _rows[Math.Clamp(index, 0, _rows.Count - 1)].Entry;
+        return _sortKey.StartsWith("created", StringComparison.Ordinal) && entry.CreatedUtcTicks > 0
+            ? entry.CreatedUtcTicks : entry.LastWriteUtcTicks;
+    }
+
+    private bool FollowRail(long ticks, bool reset = false)
+    {
+        var next = DateRailPolicy.Follow(_timelineMinTicks, _timelineMaxTicks, ticks, _railZoom,
+            reset ? 0 : _railMinTicks, reset ? 0 : _railMaxTicks);
+        if (next.Minimum == _railMinTicks && next.Maximum == _railMaxTicks) return false;
+        _railMinTicks = next.Minimum;
+        _railMaxTicks = next.Maximum;
+        return true;
+    }
+
     private double DateFraction(long ticks)
     {
-        if (_timelineMaxTicks <= _timelineMinTicks) return 0;
-        var ratio = Math.Clamp((ticks - (double)_timelineMinTicks) /
-            (_timelineMaxTicks - (double)_timelineMinTicks), 0, 1);
+        if (_railMaxTicks <= _railMinTicks) return 0;
+        var ratio = Math.Clamp((ticks - (double)_railMinTicks) /
+            (_railMaxTicks - (double)_railMinTicks), 0, 1);
         return _sortKey.EndsWith("-asc", StringComparison.Ordinal) ? ratio : 1 - ratio;
     }
 
     private long DateForFraction(double fraction)
     {
-        var ratio = _sortKey.EndsWith("-asc", StringComparison.Ordinal)
-            ? fraction : 1 - fraction;
-        return _timelineMinTicks + (long)((_timelineMaxTicks - _timelineMinTicks) *
-            Math.Clamp(ratio, 0d, 1d));
+        var ratio = _sortKey.EndsWith("-asc", StringComparison.Ordinal) ? fraction : 1 - fraction;
+        return _railMinTicks + (long)((_railMaxTicks - _railMinTicks) * Math.Clamp(ratio, 0d, 1d));
     }
 
-    private string TimelineLabel(double fraction)
+    private string TimelineLabel(double fraction, string dateFormat = "dd.MM.yyyy")
     {
-        if (TimelineUsesDate && _timelineMaxTicks > _timelineMinTicks)
+        if (TimelineUsesDate && _railMaxTicks >= _railMinTicks && _matchedCount > 0)
         {
-            var ticks = Math.Clamp(DateForFraction(fraction), DateTime.MinValue.Ticks,
-                DateTime.MaxValue.Ticks);
+            var ticks = Math.Clamp(DateForFraction(fraction), DateTime.MinValue.Ticks, DateTime.MaxValue.Ticks);
             return new DateTime(ticks, DateTimeKind.Utc).ToLocalTime()
-                .ToString("MMM yyyy", System.Globalization.CultureInfo.GetCultureInfo("pl-PL"));
+                .ToString(dateFormat, System.Globalization.CultureInfo.GetCultureInfo("pl-PL"));
         }
         if (_sortKey.StartsWith("rating", StringComparison.Ordinal))
         {
@@ -635,11 +665,9 @@ public sealed partial class MainWindow : Window
         }
         if (_sortKey.StartsWith("favorites", StringComparison.Ordinal))
             return _sortKey.EndsWith("-asc", StringComparison.Ordinal)
-                ? (fraction >= 0.5 ? "♥" : "—")
-                : (fraction >= 0.5 ? "—" : "♥");
+                ? (fraction >= 0.5 ? "♥" : "—") : (fraction >= 0.5 ? "—" : "♥");
         return _sortKey.EndsWith("-asc", StringComparison.Ordinal)
-            ? (fraction >= 0.5 ? "Z" : "A")
-            : (fraction >= 0.5 ? "A" : "Z");
+            ? (fraction >= 0.5 ? "Z" : "A") : (fraction >= 0.5 ? "A" : "Z");
     }
 
     private void UpdateTimelinePosition()
@@ -648,21 +676,20 @@ public sealed partial class MainWindow : Window
         var fraction = 0d;
         if (_rows.Count > 0)
         {
-            var itemIndex = EstimateVisibleMediaIndex();
-            var visibleIndex = Math.Clamp(itemIndex, 0, _rows.Count - 1);
-            if (TimelineUsesDate && _timelineMaxTicks > _timelineMinTicks)
+            if (TimelineUsesDate)
             {
-                var entry = _rows[visibleIndex].Entry;
-                var ticks = _sortKey.StartsWith("created", StringComparison.Ordinal)
-                    && entry.CreatedUtcTicks > 0 ? entry.CreatedUtcTicks
-                    : entry.LastWriteUtcTicks;
+                var ticks = VisibleDateTicks();
+                if (FollowRail(ticks)) RenderTimelineMarkers();
                 fraction = DateFraction(ticks);
             }
             else if (_matchedCount > 1)
-                fraction = Math.Clamp((_windowStartOffset + (double)visibleIndex) /
-                    (_matchedCount - 1), 0, 1);
+            {
+                var index = Math.Clamp(EstimateVisibleMediaIndex(), 0, _rows.Count - 1);
+                fraction = Math.Clamp((_windowStartOffset + (double)index) / (_matchedCount - 1), 0, 1);
+            }
         }
         MoveTimelineThumb(fraction);
+        if (_railHovering) ShowTimelineBubble(_railHoverFraction);
     }
 
     private int EstimateVisibleMediaIndex()
@@ -700,12 +727,18 @@ public sealed partial class MainWindow : Window
     private void MoveTimelineThumb(double fraction)
     {
         fraction = Math.Clamp(fraction, 0, 1);
-        var height = Math.Max(1d, TimelineTrack.ActualHeight - 24);
-        var y = 12 + height * fraction;
+        var height = Math.Max(1d, TimelineTrack.ActualHeight - 42);
+        var y = 30 + height * fraction;
         Canvas.SetTop(TimelineThumb, y);
+    }
+
+    private void ShowTimelineBubble(double fraction)
+    {
+        var y = 30 + Math.Max(1d, TimelineTrack.ActualHeight - 42) * Math.Clamp(fraction, 0, 1);
         Canvas.SetTop(TimelineBubble, Math.Clamp(y - 14, 0,
             Math.Max(0, TimelineTrack.ActualHeight - 30)));
         TimelineValue.Text = TimelineLabel(fraction);
+        TimelineBubble.Visibility = Visibility.Visible;
     }
 
     private void RenderTimelineMarkers()
@@ -714,8 +747,8 @@ public sealed partial class MainWindow : Window
         TimelineMarks.Children.Clear();
         void Mark(double fraction, string label, bool big)
         {
-            var top = 12 + Math.Clamp(fraction, 0, 1) *
-                Math.Max(1d, TimelineTrack.ActualHeight - 24);
+            var top = 30 + Math.Clamp(fraction, 0, 1) *
+                Math.Max(1d, TimelineTrack.ActualHeight - 42);
             var dash = new Border
             {
                 Width = big ? 9 : 4,
@@ -742,30 +775,26 @@ public sealed partial class MainWindow : Window
             TimelineMarks.Children.Add(text);
         }
 
-        if (TimelineUsesDate && _timelineMaxTicks > _timelineMinTicks)
+        if (TimelineUsesDate && _matchedCount > 0 && _railMaxTicks >= _railMinTicks)
         {
-            var firstYear = new DateTime(_timelineMinTicks, DateTimeKind.Utc).Year;
-            var lastYear = new DateTime(_timelineMaxTicks, DateTimeKind.Utc).Year;
-            var years = Math.Clamp(lastYear - firstYear + 1, 1, 150);
-            var step = Math.Max(1, (int)Math.Ceiling(years * 35d /
-                Math.Max(1, TimelineTrack.ActualHeight - 24)));
-            for (var year = firstYear; year <= lastYear; year++)
-            {
-                var ticks = new DateTime(year, 1, 1, 0, 0, 0,
-                    DateTimeKind.Utc).Ticks;
-                var isMajor = year == firstYear || year == lastYear ||
-                    (year - firstYear) % step == 0;
-                Mark(DateFraction(ticks), year.ToString(), isMajor);
-            }
+            var days = TimeSpan.FromTicks(_railMaxTicks - _railMinTicks).TotalDays;
+            var count = Math.Clamp((int)(TimelineTrack.ActualHeight / 65), 2, 12);
+            var format = days < 370 ? "dd.MM" : days < 3650 ? "MM.yy" : "yyyy";
+            if (_railMaxTicks == _railMinTicks) Mark(0, TimelineLabel(0, "dd.MM"), true);
+            else for (var i = 0; i <= count; i++)
+                Mark(i / (double)count, TimelineLabel(i / (double)count, format), true);
+            TimelineRange.Text = DateRailPolicy.Days[_railZoom] == 0 ? "Całość" : $"{DateRailPolicy.Days[_railZoom]} d";
         }
         else if (_sortKey.StartsWith("rating", StringComparison.Ordinal))
         {
+            TimelineRange.Text = "";
             for (var i = 0; i <= 5; i++)
                 Mark(i / 5d,
                     (_sortKey.EndsWith("-asc", StringComparison.Ordinal) ? i : 5 - i) + "★", true);
         }
         else
         {
+            TimelineRange.Text = "";
             Mark(0, TimelineLabel(0), true);
             Mark(1, TimelineLabel(1), true);
         }
@@ -784,6 +813,7 @@ public sealed partial class MainWindow : Window
             CurrentGalleryScroll()?.ChangeView(null, 0, null, true);
             _lastGalleryOffset = 0;
             _suppressScrollPaging = false;
+            UpdateTimelinePosition();
         });
     }
 
@@ -1268,32 +1298,49 @@ public sealed partial class MainWindow : Window
     private double TimelineFractionFromPointer(PointerRoutedEventArgs e)
     {
         var y = e.GetCurrentPoint(TimelineTrack).Position.Y;
-        return Math.Clamp((y - 12) / Math.Max(1, TimelineTrack.ActualHeight - 24), 0, 1);
+        return Math.Clamp((y - 30) / Math.Max(1, TimelineTrack.ActualHeight - 42), 0, 1);
     }
 
     private void TimelineTrack_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (!_isReady) return;
-        RenderTimelineMarkers();
         UpdateTimelinePosition();
+        RenderTimelineMarkers();
+    }
+
+    private void TimelineTrack_PointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _railHovering = true;
+        _railHoverFraction = TimelineFractionFromPointer(e);
+        if (_isReady && _matchedCount > 0) ShowTimelineBubble(_railHoverFraction);
+    }
+
+    private void TimelineTrack_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _railHovering = false;
+        if (!_timelineDragging) TimelineBubble.Visibility = Visibility.Collapsed;
     }
 
     private void TimelineTrack_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (!_isReady || _matchedCount <= 0) return;
+        if (!_isReady || _matchedCount <= 0 || _loadingPage) return;
         _timelineDragging = TimelineTrack.CapturePointer(e.Pointer);
         if (!_timelineDragging) return;
         _timelineDragFraction = TimelineFractionFromPointer(e);
-        TimelineBubble.Visibility = Visibility.Visible;
         MoveTimelineThumb(_timelineDragFraction);
+        ShowTimelineBubble(_timelineDragFraction);
         e.Handled = true;
     }
 
     private void TimelineTrack_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
+        if (!_isReady || _matchedCount <= 0) return;
+        var fraction = TimelineFractionFromPointer(e);
+        _railHoverFraction = fraction;
+        ShowTimelineBubble(fraction);
         if (!_timelineDragging) return;
-        _timelineDragFraction = TimelineFractionFromPointer(e);
-        MoveTimelineThumb(_timelineDragFraction);
+        _timelineDragFraction = fraction;
+        MoveTimelineThumb(fraction);
         e.Handled = true;
     }
 
@@ -1304,46 +1351,121 @@ public sealed partial class MainWindow : Window
         _timelineDragging = false;
         TimelineTrack.ReleasePointerCapture(e.Pointer);
         MoveTimelineThumb(_timelineDragFraction);
-        TimelineBubble.Visibility = Visibility.Collapsed;
+        ShowTimelineBubble(_timelineDragFraction);
         e.Handled = true;
         await SeekTimelineAsync(_timelineDragFraction);
     }
 
     private void TimelineTrack_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
     {
+        if (!_timelineDragging) return; // normal release is handled independently
         _timelineDragging = false;
         TimelineBubble.Visibility = Visibility.Collapsed;
-        // Don't snap back to the PREVIOUS date between pointer release and
-        // completion of the asynchronous SQLite date seek.
+        UpdateTimelinePosition();
+    }
+
+    private async void TimelineTrack_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        var delta = e.GetCurrentPoint(TimelineTrack).Properties.MouseWheelDelta;
+        if (!_isReady || delta == 0 || _matchedCount <= 0 || _timelineDragging) return;
+        e.Handled = true;
+        if ((e.KeyModifiers & Windows.System.VirtualKeyModifiers.Control) != 0 && TimelineUsesDate)
+        {
+            _railZoom = Math.Clamp(_railZoom + (delta > 0 ? -1 : 1), 0, DateRailPolicy.Days.Length - 1);
+            FollowRail(VisibleDateTicks(), reset: true);
+            RenderTimelineMarkers();
+            UpdateTimelinePosition();
+            ShowTimelineBubble(TimelineFractionFromPointer(e));
+            return;
+        }
+        // Each physical detent advances one visual row, never one database page.
+        _railWheelSteps = Math.Clamp(_railWheelSteps +
+            (delta > 0 ? -1 : 1) * Math.Max(1, Math.Abs(delta) / 120), -40, 40);
+        if (_railWheelBusy) return;
+        _railWheelBusy = true;
+        var version = _queryVersion;
+        var seekVersion = _timelineSeekVersion;
+        var waitSince = Environment.TickCount64;
+        try
+        {
+            while (_isReady && _railWheelSteps != 0 && version == _queryVersion && seekVersion == _timelineSeekVersion)
+            {
+                if (_loadingPage || _timelineDragging) break;
+                if (_loadingMore || _suppressScrollPaging)
+                {
+                    if (Environment.TickCount64 - waitSince > 1500) break;
+                    await Task.Delay(30); continue;
+                }
+                waitSince = Environment.TickCount64;
+                var direction = Math.Sign(_railWheelSteps);
+                _railWheelSteps -= direction;
+                var scroll = CurrentGalleryScroll();
+                if (scroll is null) break;
+                ++_scrollInputVersion;
+                _lastGalleryMovement = Environment.TickCount64;
+                var step = _layoutKey == "river" ? RiverRowPolicy.Height + 4 : SquareGeometry().Height;
+                var target = scroll.VerticalOffset + direction * step;
+                if (direction > 0 && target > scroll.ScrollableHeight &&
+                    _windowStartOffset + _rows.Count < _matchedCount)
+                    await AppendMoreAsync();
+                else if (direction < 0 && target < 0 && _windowStartOffset > 0)
+                    await PrependEarlierAsync();
+                if (version != _queryVersion || seekVersion != _timelineSeekVersion || !_isReady) break;
+                scroll = CurrentGalleryScroll();
+                if (scroll is null) break;
+                target = Math.Clamp(scroll.VerticalOffset + direction * step, 0, scroll.ScrollableHeight);
+                scroll.ChangeView(null, target, null, true);
+                _pagingBoundaryArmed = true;
+                UpdateTimelinePosition();
+                await Task.Delay(20);
+            }
+        }
+        finally { _railWheelBusy = false; _railWheelSteps = 0; }
     }
 
     private async Task SeekTimelineAsync(double fraction)
     {
-        if (!_isReady || _loadingPage || _matchedCount <= 0 ||
-            _appliedContext is not { } context) return;
+        if (!_isReady || _loadingPage || _matchedCount <= 0 || _appliedContext is not { } context)
+        {
+            UpdateTimelinePosition();
+            return;
+        }
         var queryVersion = _queryVersion;
         var ticket = ++_timelineSeekVersion;
         _suppressScrollPaging = true;
         _pagingBoundaryArmed = false;
-        GalleryLoadingOverlay.Visibility = Visibility.Visible;
         try
         {
             long target;
-            if (TimelineUsesDate && _timelineMaxTicks > _timelineMinTicks)
+            if (TimelineUsesDate && _railMaxTicks >= _railMinTicks)
             {
                 var date = DateForFraction(fraction);
                 target = await _database.GetOffsetForDateAsync(date,
                     ascending: context.SortKey.EndsWith("-asc", StringComparison.Ordinal),
                     creationDate: context.SortKey.StartsWith("created", StringComparison.Ordinal),
-                    sourceId: context.SourceId,
-                    favoritesOnly: context.FavoritesOnly,
+                    sourceId: context.SourceId, favoritesOnly: context.FavoritesOnly,
                     search: context.Search, folderPath: context.FolderPath);
             }
             else target = (long)Math.Round((_matchedCount - 1) * fraction);
 
             if (ticket != _timelineSeekVersion || queryVersion != _queryVersion) return;
-            await LoadPageAsync((int)Math.Min(int.MaxValue,
-                Math.Clamp(target, 0, _matchedCount - 1)));
+            target = Math.Clamp(target, 0, _matchedCount - 1);
+            var local = target - _windowStartOffset;
+            // Do not discard thumbnails or teleport to a page boundary if the
+            // requested media is already in memory with enough following rows.
+            if (local >= 0 && local < _rows.Count &&
+                (local < _rows.Count - 32 || _windowStartOffset + _rows.Count >= _matchedCount))
+            {
+                var anchor = new ScrollAnchor(_rows[(int)local].Entry.Id, 0);
+                await RestoreGalleryScrollAsync(anchor, ResolveScrollAnchor(anchor) ?? 0, queryVersion);
+                if (ticket == _timelineSeekVersion && queryVersion == _queryVersion)
+                {
+                    _suppressScrollPaging = false;
+                    _pagingBoundaryArmed = true;
+                    UpdateTimelinePosition();
+                }
+            }
+            else await LoadPageAsync((int)Math.Min(int.MaxValue, target));
         }
         catch (Exception ex)
         {
@@ -1351,6 +1473,7 @@ public sealed partial class MainWindow : Window
             OperationStatus.Text = "Błąd przejścia do daty: " + ex.Message;
             GalleryLoadingOverlay.Visibility = Visibility.Collapsed;
             _suppressScrollPaging = false;
+            _pagingBoundaryArmed = true;
         }
     }
 
@@ -1604,7 +1727,16 @@ public sealed partial class MainWindow : Window
             var viewer = new ViewerWindow(_database, _favorites, _thumbnailCache,
                 context, () => _ = LoadPageAsync());
             _openViewers.Add(viewer);
-            viewer.Closed += (_, _) => _openViewers.Remove(viewer);
+            ForegroundPriorityStatus.Visibility = Visibility.Visible;
+            viewer.Closed += (_, _) =>
+            {
+                _openViewers.Remove(viewer);
+                if (_isReady && _openViewers.Count == 0)
+                {
+                    ForegroundPriorityStatus.Visibility = Visibility.Collapsed;
+                    if (AutoIndexBox.IsChecked == true) AutoIndexStatus.Text = "Auto: aktywne";
+                }
+            };
             var maximize = WindowPlacementStore.IsMaximized(this);
             viewer.Activate();
             WindowPlacementStore.RestoreAndTrack(viewer, maximize);
@@ -1729,6 +1861,11 @@ public sealed partial class MainWindow : Window
 
     private async Task AutoIndexTickAsync()
     {
+        if (_isReady && ForegroundMediaPriority.IsActive)
+        {
+            AutoIndexStatus.Text = "Auto: priorytet podglądu";
+            return;
+        }
         if (_isReady && _autoCheckTask is not null) { RenderAutoActivity(); return; }
         if (!_isReady || _autoTransition || _manualScanActive || _registeringLocation ||
             AutoIndexBox.IsChecked != true || _autoCheckTask is not null) return;

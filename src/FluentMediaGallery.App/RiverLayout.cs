@@ -63,7 +63,7 @@ public static class RiverLayout
         var result = new List<MediaDimension>();
         foreach (var row in items)
         {
-            ct.ThrowIfCancellationRequested();
+            await ForegroundMediaPriority.WaitAsync(ct);
             var entry = row.Entry;
             if (entry.PixelWidth > 0 && entry.PixelHeight > 0)
                 continue;

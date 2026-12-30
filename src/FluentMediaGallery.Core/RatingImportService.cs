@@ -34,7 +34,7 @@ public sealed class RatingImportService
 
     private async Task<(ReadState State, T Value)> RunBoundedAsync<T>(Func<T> read, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
+        await ForegroundMediaPriority.WaitAsync(ct);
         if (!_readSlots.Wait(0)) return (ReadState.Busy, default!);
         var task = Task.Run(() =>
         {
@@ -62,6 +62,7 @@ public sealed class RatingImportService
         {
             token.ThrowIfCancellationRequested();
             if (deferred?.ContainsKey(item.Id) == true) return;
+            await ForegroundMediaPriority.WaitAsync(token);
             heartbeat?.Invoke(item.Path);
             try
             {

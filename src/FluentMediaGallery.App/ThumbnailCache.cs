@@ -19,6 +19,7 @@ public sealed class ShellThumbnailCache
     private const int ImageEdge = 320;
     private const uint ThumbnailOnly = 0x00000008;
     private readonly SemaphoreSlim _workers = new(5, 5);
+    private readonly SemaphoreSlim _viewerWorkers = new(2, 2);
     private readonly SemaphoreSlim _pruneGuard = new(1, 1);
     private int _created;
 
@@ -26,7 +27,7 @@ public sealed class ShellThumbnailCache
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "FluentMediaGallery", "Thumbnails", "v1");
 
-    public async Task<string?> GetOrCreateAsync(MediaEntry item, CancellationToken ct = default)
+    public async Task<string?> GetOrCreateAsync(MediaEntry item, CancellationToken ct = default, bool foreground = false)
     {
         var cacheKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             item.FullPath.ToUpperInvariant() + "|" + item.Size + "|" + item.LastWriteUtcTicks +
@@ -36,10 +37,13 @@ public sealed class ShellThumbnailCache
 
         if (File.Exists(destination)) return destination;
 
-        await _workers.WaitAsync(ct).ConfigureAwait(false);
+        if (!foreground) await ForegroundMediaPriority.WaitAsync(ct).ConfigureAwait(false);
+        var workers = foreground ? _viewerWorkers : _workers;
+        await workers.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (File.Exists(destination)) return destination;
+            if (!foreground) await ForegroundMediaPriority.WaitAsync(ct).ConfigureAwait(false);
             // WaitAsync can complete synchronously on the UI thread.
             // Even File.Exists on a disconnected UNC path can block for seconds.
             var result = await Task.Run(async () =>
@@ -58,7 +62,7 @@ public sealed class ShellThumbnailCache
                 _ = Task.Run(TrimCacheBestEffort);
             return result;
         }
-        finally { _workers.Release(); }
+        finally { workers.Release(); }
     }
 
     private static async Task<string?> ExtractFullPhotoAsync(string mediaPath, string directory,

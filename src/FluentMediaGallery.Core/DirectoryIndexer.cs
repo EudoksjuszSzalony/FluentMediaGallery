@@ -50,6 +50,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
     public async Task<ScanResult> ScanAsync(LibrarySource source, IProgress<int>? progress = null,
         CancellationToken ct = default, IProgress<ScanActivity>? activity = null)
     {
+        await ForegroundMediaPriority.WaitAsync(ct);
         activity?.Report(new ScanActivity(source.Root, source.Root, "Sprawdzanie dostępności"));
         if (!Directory.Exists(source.Root))
         {
@@ -68,6 +69,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
         ct.ThrowIfCancellationRequested();
 
         state.Report(source.Root, "Weryfikacja i zapis stanu", true);
+        await ForegroundMediaPriority.WaitAsync(ct);
         var online = Directory.Exists(source.Root);
         var completed = state.Errors == 0 && online;
         var missing = completed
@@ -87,7 +89,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
         var state = new Traversal(source, DateTime.UtcNow.Ticks, database, null, null, ct, activity);
         foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            ct.ThrowIfCancellationRequested();
+            await ForegroundMediaPriority.WaitAsync(ct);
             try
             {
                 if (!IsWithinSource(path, source.Root) || IsExcluded(path, source.Root) ||
@@ -161,7 +163,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
             queue.Push(root);
             while (queue.TryPop(out var directory))
             {
-                ct.ThrowIfCancellationRequested();
+                await ForegroundMediaPriority.WaitAsync(ct);
                 Report(directory, "Przeszukiwanie katalogu");
                 try
                 {
@@ -169,7 +171,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
                     // size and timestamps. Do not query each path again via SMB.
                     foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos("*", Enumeration))
                     {
-                        ct.ThrowIfCancellationRequested();
+                        await ForegroundMediaPriority.WaitAsync(ct);
                         try
                         {
                             if (IsExcluded(entry.FullName, source.Root) ||

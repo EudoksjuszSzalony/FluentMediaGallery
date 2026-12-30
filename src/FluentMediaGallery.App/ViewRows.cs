@@ -80,14 +80,14 @@ public sealed class MediaRow : INotifyPropertyChanged
 
     public MediaRow(MediaEntry entry) => Entry = entry;
 
-    public async void EnsureThumbnail(ShellThumbnailCache cache, DispatcherQueue dispatcher)
+    public async void EnsureThumbnail(ShellThumbnailCache cache, DispatcherQueue dispatcher, bool foreground = false)
     {
         if (_loadingStarted) return;
         _loadingStarted = true;
         try
         {
             var ct = _thumbnailCancellation.Token;
-            var path = await cache.GetOrCreateAsync(Entry, ct);
+            var path = await cache.GetOrCreateAsync(Entry, ct, foreground);
             if (path is null || ct.IsCancellationRequested) return;
 
             // BitmapImage is a XAML object: create and update it only on the UI thread.
