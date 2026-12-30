@@ -1,4 +1,4 @@
-# NAS change worker — proposed architecture (not implemented)
+# NAS change worker — architecture and stage 1 implementation
 
 ## Goal
 Avoid repeatedly walking ~200,000 media files over SMB. Windows keeps its SQLite gallery and thumbnail cache; the NAS worker watches only user-selected local directories and publishes **metadata/change hints**, never media contents or ratings. The worker does not write or delete photos/videos. Existing SMB access remains the actual media transport.
@@ -23,3 +23,18 @@ Avoid repeatedly walking ~200,000 media files over SMB. Windows keeps its SQLite
 3. Deploy against test directories on TrueNAS/unRAID first; benchmark 200k files, restart both sides, disconnect/restore network, mover and direct disk access. Then opt in individual production shares.
 
 Current Windows scan: committed changed batches persist; traversal stack and unseen snapshot are in memory, so a restarted full scan checks paths again. A future durable per-directory checkpoint could accelerate interrupted fallback scans, but must track reconciliation generations and filesystem changes while offline. The NAS journal/manifest approach avoids most full SMB traversals altogether.
+
+
+## Stage 1 status (2026-12-30)
+The standalone Linux worker is implemented under [nas-worker](../nas-worker/README.md).
+The Windows client and deployment on actual TrueNAS remain **not implemented/tested**, respectively.
+Media lives only on TrueNAS; unRAID is an optional independent backup destination.
+Local SQLite WAL is the primary store, independent of MariaDB/PostgreSQL.
+The v1 protocol uses global sequence, upsert/delete/reconcile_required/reconciled, size and
+mtime_ns; rename is represented by delete/upsert, not an explicit rename event.
+Manifest pages use a stable head or return 409 and require a restart. Local startup and
+periodic reconciliation scan metadata; deletions are reconciled locally rather than
+over SMB. Journal retention is unbounded in stage 1.
+Online SQLite backup archives include the database and root configuration with checksums.
+Restore into empty state rotates the stream and requires reconciliation; credentials,
+media and Windows SQLite backups are separate.

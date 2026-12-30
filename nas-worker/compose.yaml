@@ -1,0 +1,35 @@
+services:
+  fmg-worker:
+    build: .
+    restart: unless-stopped
+    user: "${FMG_UID:-1000}:${FMG_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp
+    ports:
+      - "${FMG_BIND_IP:-127.0.0.1}:8766:8766"
+    volumes:
+      - type: bind
+        source: ${FMG_MEDIA_PATH:?set exact TrueNAS media path}
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FMG_CONFIG_PATH:?set worker config directory}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FMG_STATE_PATH:?set worker state directory}
+        target: /state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FMG_BACKUP_PATH:?set backup directory}
+        target: /backups
+        bind:
+          create_host_path: false

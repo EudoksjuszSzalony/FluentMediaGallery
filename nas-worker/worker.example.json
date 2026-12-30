@@ -1,0 +1,7 @@
+{
+  "roots": [
+    {"id": "photos", "path": "/media", "marker": "replace-with-unique-root-id"}
+  ],
+  "reconcile_seconds": 1800,
+  "backup_seconds": 86400
+}
