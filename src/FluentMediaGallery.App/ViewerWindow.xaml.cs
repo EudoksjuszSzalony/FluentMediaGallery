@@ -43,6 +43,17 @@ public sealed partial class ViewerWindow : Window
     private long _offset;
     private long _selectedMediaId;
     private int _loadVersion;
+    private IDisposable? _loadPriority;
+    private IDisposable? _videoPriority;
+    private long _videoPriorityStarted;
+    private bool _videoBuffering;
+    private bool _videoFailed;
+    private MediaPlaybackState? _lastVideoState;
+    private bool _videoSeekPending;
+    private double _videoSeekTarget;
+    private const double VideoBufferTargetSeconds = 30;
+    private const long VideoWarmupLimitMs = 10000;
+    private const long VideoStallLimitMs = 120000;
     private bool _filmstripVisible = true;
     private bool _suppressFilmstrip;
     private bool _updatingZoom;
@@ -76,6 +87,9 @@ public sealed partial class ViewerWindow : Window
     private int _videoVersion;
     private TypedEventHandler<MediaPlayer, object>? _videoOpenedHandler;
     private TypedEventHandler<MediaPlayer, MediaPlayerFailedEventArgs>? _videoFailedHandler;
+    private TypedEventHandler<MediaPlaybackSession, object>? _bufferingStartedHandler;
+    private TypedEventHandler<MediaPlaybackSession, object>? _bufferingEndedHandler;
+    private TypedEventHandler<MediaPlaybackSession, object>? _seekCompletedHandler;
     private string _videoFormat = "";
     private DispatcherQueueTimer? _videoUiTimer;
     private bool _videoControlsVisible;
@@ -150,7 +164,6 @@ public sealed partial class ViewerWindow : Window
             new PointerEventHandler(PhotoPan_Canceled), true);
         FullImage.AddHandler(UIElement.PointerCaptureLostEvent,
             new PointerEventHandler(PhotoPan_Canceled), true);
-        var priority = ForegroundMediaPriority.Enter();
         this.Closed += (_, _) =>
         {
             ++_loadVersion;
@@ -163,9 +176,78 @@ public sealed partial class ViewerWindow : Window
             finally
             {
                 try { CloseVideo(); }
-                finally { priority.Dispose(); }
+                finally { ReleaseLoadPriority(); ReleaseVideoPriority(); }
             }
         };
+    }
+
+    private void BeginLoadPriority() => _loadPriority ??= ForegroundMediaPriority.Enter();
+
+    private void ReleaseLoadPriority()
+    {
+        _loadPriority?.Dispose();
+        _loadPriority = null;
+    }
+
+    private void BeginVideoPriority()
+    {
+        _videoPriority ??= ForegroundMediaPriority.Enter();
+        _videoPriorityStarted = Environment.TickCount64;
+    }
+
+    private void ReleaseVideoPriority()
+    {
+        _videoPriority?.Dispose();
+        _videoPriority = null;
+    }
+
+    // Only the native playback engine controls its actual read-ahead. If it
+    // exposes buffered ranges, aim for 30 seconds; do not hold the background
+    // forever when ranges are absent or the decoder prefers a smaller buffer.
+    private void RefreshVideoPriority(MediaPlaybackSession session)
+    {
+        var state = session.PlaybackState;
+        if (state == MediaPlaybackState.Buffering && _lastVideoState != state && _videoPriority is null)
+            BeginVideoPriority();
+        _lastVideoState = state;
+        if (_videoPriority is null) return;
+        var elapsed = Environment.TickCount64 - _videoPriorityStarted;
+        if (elapsed >= VideoStallLimitMs)
+        {
+            _videoSeekPending = false;
+            ReleaseVideoPriority();
+            return;
+        }
+        if (!_videoControlsReady || state is MediaPlaybackState.Opening or MediaPlaybackState.Buffering)
+            return;
+        if (_videoSeekPointerId.HasValue) return;
+        if (_videoSeekPending && elapsed < 5000) return;
+        _videoSeekPending = false;
+        // Hold briefly to avoid a release/reacquire race at a seek or open.
+        if (elapsed < 350) return;
+        if (!_videoWantsPlayback || state == MediaPlaybackState.Paused)
+        {
+            ReleaseVideoPriority();
+            return;
+        }
+
+        double? buffered = null;
+        try
+        {
+            var position = session.Position;
+            foreach (var range in session.GetBufferedRanges())
+            {
+                if (range.Start <= position && range.End >= position)
+                    buffered = Math.Max(buffered ?? 0, (range.End - position).TotalSeconds);
+            }
+        }
+        catch (Exception ex) { Debug.WriteLine("Buffered ranges: " + ex.Message); }
+        var remaining = Math.Max(0, (session.NaturalDuration - session.Position).TotalSeconds);
+        var target = Math.Min(VideoBufferTargetSeconds, remaining);
+        if (buffered.HasValue && buffered.Value >= target ||
+            state == MediaPlaybackState.Playing && elapsed >= VideoWarmupLimitMs ||
+            state == MediaPlaybackState.None)
+            ReleaseVideoPriority();
     }
 
     /// <summary>Open a frozen snapshot of the Explorer folder without indexing it.</summary>
@@ -174,6 +256,7 @@ public sealed partial class ViewerWindow : Window
         _ready = true;
         _externalFile = true;
         _navigating = true;
+        BeginLoadPriority();
         try
         {
             var fullPath = Path.GetFullPath(path);
@@ -198,7 +281,7 @@ public sealed partial class ViewerWindow : Window
                 ImageMessage.Text = "Nie można otworzyć pliku: " + ex.Message;
             }
         }
-        finally { _navigating = false; }
+        finally { _navigating = false; ReleaseLoadPriority(); }
     }
 
     private async Task<IReadOnlyList<MediaEntry>> ReadExternalPageAsync(int pageStart)
@@ -248,6 +331,7 @@ public sealed partial class ViewerWindow : Window
     {
         _ready = true;
         _navigating = true;
+        BeginLoadPriority();
         try
         {
             _total = await _database.CountFilteredAsync(_context.SourceId, _context.FavoritesOnly,
@@ -288,12 +372,13 @@ public sealed partial class ViewerWindow : Window
         {
             if (_ready) ImageMessage.Text = "Błąd otwierania podglądu: " + ex.Message;
         }
-        finally { _navigating = false; }
+        finally { _navigating = false; ReleaseLoadPriority(); }
     }
 
     private async Task ShowCurrentAsync(long? expectedMediaId = null)
     {
         var ticket = ++_loadVersion;
+        BeginLoadPriority();
         try { await ShowCurrentCoreAsync(ticket, expectedMediaId); }
         catch (Exception ex)
         {
@@ -306,6 +391,7 @@ public sealed partial class ViewerWindow : Window
             LoadingIndicator.IsActive = false;
             ImageMessage.Text = "Błąd wczytywania podglądu: " + ex.Message;
         }
+        finally { if (ticket == _loadVersion) ReleaseLoadPriority(); }
     }
 
     private async Task ShowCurrentCoreAsync(int ticket, long? expectedMediaId)
@@ -486,12 +572,44 @@ public sealed partial class ViewerWindow : Window
         var version = ++_videoVersion;
         _videoFormat = format;
         _videoSource = source;
+        _videoBuffering = false;
+        _videoFailed = false;
+        _lastVideoState = null;
+        _videoSeekPending = false;
+        BeginVideoPriority();
         // A persistent player can outlive many sources, so its identity alone
         // cannot validate a callback that was queued for an earlier film.
         _videoOpenedHandler = (sender, _) => Video_MediaOpened(sender, version);
         _videoFailedHandler = (sender, args) => Video_MediaFailed(sender, args, version);
         activePlayer.MediaOpened += _videoOpenedHandler;
         activePlayer.MediaFailed += _videoFailedHandler;
+        // MediaPlaybackSession events are asynchronous; reject callbacks from
+        // earlier sources even when the persistent MediaPlayer is reused.
+        _bufferingStartedHandler = (_, _) => _dispatcher.TryEnqueue(() =>
+        {
+            if (!IsCurrentVideo(activePlayer, version)) return;
+            if (!_videoBuffering) BeginVideoPriority();
+            _videoBuffering = true;
+        });
+        _bufferingEndedHandler = (_, _) => _dispatcher.TryEnqueue(() =>
+        {
+            if (!IsCurrentVideo(activePlayer, version)) return;
+            _videoBuffering = false;
+            RefreshVideoControls();
+        });
+        _seekCompletedHandler = (_, _) => _dispatcher.TryEnqueue(() =>
+        {
+            if (!IsCurrentVideo(activePlayer, version)) return;
+            TryReleaseVideo(() =>
+            {
+                if (Math.Abs(activePlayer.PlaybackSession.Position.TotalSeconds - _videoSeekTarget) < 1.5)
+                    _videoSeekPending = false;
+            });
+            RefreshVideoControls();
+        });
+        activePlayer.PlaybackSession.BufferingStarted += _bufferingStartedHandler;
+        activePlayer.PlaybackSession.BufferingEnded += _bufferingEndedHandler;
+        activePlayer.PlaybackSession.SeekCompleted += _seekCompletedHandler;
         _videoControlsReady = false;
         _videoDurationSeconds = 0;
         ResetVideoScrub();
@@ -517,7 +635,7 @@ public sealed partial class ViewerWindow : Window
     }
 
     private bool IsCurrentVideo(MediaPlayer sender, int version) =>
-        _ready && _isVideo && _videoSource is not null &&
+        _ready && _isVideo && !_videoFailed && _videoSource is not null &&
         version == _videoVersion && ReferenceEquals(sender, _videoPlayer);
 
     private void Video_MediaOpened(MediaPlayer sender, int version)
@@ -549,8 +667,10 @@ public sealed partial class ViewerWindow : Window
         _dispatcher.TryEnqueue(() =>
         {
             if (!IsCurrentVideo(sender, version)) return;
+            _videoFailed = true;
             _videoControlsReady = false;
             _videoWantsPlayback = false;
+            ReleaseVideoPriority();
             ResetVideoScrub();
             _videoUiTimer?.Stop();
             VideoSeekSlider.IsEnabled = false;
@@ -568,6 +688,10 @@ public sealed partial class ViewerWindow : Window
     {
         // Idempotent: navigation and ShowCurrentAsync can both call this.
         _videoUiTimer?.Stop();
+        ReleaseVideoPriority();
+        _videoBuffering = false;
+        _lastVideoState = null;
+        _videoSeekPending = false;
         _videoControlsReady = false;
         _videoWantsPlayback = false;
         ResetVideoScrub();
@@ -583,6 +707,12 @@ public sealed partial class ViewerWindow : Window
                 player.MediaOpened -= _videoOpenedHandler;
             if (_videoFailedHandler is not null)
                 player.MediaFailed -= _videoFailedHandler;
+            if (_bufferingStartedHandler is not null)
+                TryReleaseVideo(() => player.PlaybackSession.BufferingStarted -= _bufferingStartedHandler);
+            if (_bufferingEndedHandler is not null)
+                TryReleaseVideo(() => player.PlaybackSession.BufferingEnded -= _bufferingEndedHandler);
+            if (_seekCompletedHandler is not null)
+                TryReleaseVideo(() => player.PlaybackSession.SeekCompleted -= _seekCompletedHandler);
             TryReleaseVideo(() =>
             {
                 if (player.PlaybackSession.CanPause) player.Pause();
@@ -590,6 +720,7 @@ public sealed partial class ViewerWindow : Window
         }
         _videoOpenedHandler = null;
         _videoFailedHandler = null;
+        _bufferingStartedHandler = _bufferingEndedHandler = _seekCompletedHandler = null;
         if (element is not null)
         {
             TryReleaseVideo(() => element.AutoPlay = false);
@@ -659,10 +790,12 @@ public sealed partial class ViewerWindow : Window
     private void RefreshVideoControls()
     {
         var player = _videoPlayer;
-        if (!_ready || !_isVideo || _videoSource is null || player is null || !_videoControlsReady) return;
+        if (!_ready || !_isVideo || _videoFailed || _videoSource is null || player is null) return;
         try
         {
             var session = player.PlaybackSession;
+            RefreshVideoPriority(session);
+            if (!_videoControlsReady) return;
             _videoDurationSeconds = Math.Max(0, session.NaturalDuration.TotalSeconds);
             var position = Math.Clamp(session.Position.TotalSeconds, 0, _videoDurationSeconds);
             var playing = !_videoSeekPointerId.HasValue && _videoWantsPlayback &&
@@ -696,7 +829,7 @@ public sealed partial class ViewerWindow : Window
             var playing = _videoWantsPlayback &&
                 (player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering);
             if (playing) player.Pause();
-            else player.Play();
+            else { BeginVideoPriority(); player.Play(); }
             _videoWantsPlayback = !playing;
         });
         RefreshVideoControls();
@@ -734,6 +867,7 @@ public sealed partial class ViewerWindow : Window
         if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse &&
             !e.GetCurrentPoint(VideoSeekSlider).Properties.IsLeftButtonPressed) return;
 
+        BeginVideoPriority();
         _videoSeekPointerId = e.Pointer.PointerId;
         _videoSeekVersion = _videoVersion;
         _pendingVideoSeek = null;
@@ -819,7 +953,13 @@ public sealed partial class ViewerWindow : Window
         TryReleaseVideo(() =>
         {
             if (player.PlaybackSession.CanSeek)
-                player.PlaybackSession.Position = TimeSpan.FromSeconds(Math.Clamp(value, 0, 1000) / 1000 * _videoDurationSeconds);
+            {
+                // Reopen the foreground gate before issuing the native seek.
+                BeginVideoPriority();
+                _videoSeekPending = true;
+                _videoSeekTarget = Math.Clamp(value, 0, 1000) / 1000 * _videoDurationSeconds;
+                player.PlaybackSession.Position = TimeSpan.FromSeconds(_videoSeekTarget);
+            }
         });
     }
 

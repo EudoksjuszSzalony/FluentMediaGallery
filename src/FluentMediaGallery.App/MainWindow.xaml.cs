@@ -20,6 +20,7 @@ public sealed partial class MainWindow : Window
     private readonly DirectoryIndexer _indexer;
     private readonly AutoLibraryMonitor _autoMonitor;
     private readonly DispatcherQueueTimer _autoIndexTimer;
+    private readonly DispatcherQueueTimer _priorityStatusTimer;
     private Task<ScanResult?>? _autoCheckTask;
     private CancellationTokenSource? _autoCheckCancellation;
     private bool _manualScanActive;
@@ -107,6 +108,11 @@ public sealed partial class MainWindow : Window
         _autoIndexTimer.Interval = TimeSpan.FromSeconds(5);
         _autoIndexTimer.IsRepeating = true;
         _autoIndexTimer.Tick += async (_, _) => await AutoIndexTickAsync();
+        _priorityStatusTimer = _uiDispatcher.CreateTimer();
+        _priorityStatusTimer.Interval = TimeSpan.FromMilliseconds(250);
+        _priorityStatusTimer.IsRepeating = true;
+        _priorityStatusTimer.Tick += (_, _) => RefreshForegroundStatus();
+        _priorityStatusTimer.Start();
         _riverReflowTimer = _uiDispatcher.CreateTimer();
         _riverReflowTimer.Interval = TimeSpan.FromMilliseconds(150);
         _riverReflowTimer.IsRepeating = true;
@@ -126,6 +132,7 @@ public sealed partial class MainWindow : Window
             ++_timelineSeekVersion;
             _activeOperation?.Cancel();
             _autoIndexTimer.Stop();
+            _priorityStatusTimer.Stop();
             _autoCheckCancellation?.Cancel();
             var running = _autoCheckTask;
             _ = Task.Run(async () =>
@@ -1727,16 +1734,7 @@ public sealed partial class MainWindow : Window
             var viewer = new ViewerWindow(_database, _favorites, _thumbnailCache,
                 context, () => _ = LoadPageAsync());
             _openViewers.Add(viewer);
-            ForegroundPriorityStatus.Visibility = Visibility.Visible;
-            viewer.Closed += (_, _) =>
-            {
-                _openViewers.Remove(viewer);
-                if (_isReady && _openViewers.Count == 0)
-                {
-                    ForegroundPriorityStatus.Visibility = Visibility.Collapsed;
-                    if (AutoIndexBox.IsChecked == true) AutoIndexStatus.Text = "Auto: aktywne";
-                }
-            };
+            viewer.Closed += (_, _) => _openViewers.Remove(viewer);
             var maximize = WindowPlacementStore.IsMaximized(this);
             viewer.Activate();
             WindowPlacementStore.RestoreAndTrack(viewer, maximize);
@@ -1857,6 +1855,18 @@ public sealed partial class MainWindow : Window
         AutoIndexStatus.Text = waiting >= 10 ? $"Auto: oczekiwanie {waiting}s" : $"Auto: {p.Scanned:N0}";
         AutoScanDetail.Text = $"Autoindeks · {p.Stage} · {p.Scanned:N0} sprawdzonych · {p.Changed:N0} zapisanych · {p.Errors:N0} błędów · {elapsed:hh\\:mm\\:ss} · {p.Path}";
         ToolTipService.SetToolTip(AutoScanDetail, AutoScanDetail.Text);
+    }
+
+    private void RefreshForegroundStatus()
+    {
+        if (!_isReady) return;
+        var active = ForegroundMediaPriority.IsActive;
+        ForegroundPriorityStatus.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        if (!active && AutoIndexBox.IsChecked == true && AutoIndexStatus.Text == "Auto: priorytet podglądu")
+        {
+            if (_autoCheckTask is not null) RenderAutoActivity();
+            else AutoIndexStatus.Text = "Auto: aktywne";
+        }
     }
 
     private async Task AutoIndexTickAsync()

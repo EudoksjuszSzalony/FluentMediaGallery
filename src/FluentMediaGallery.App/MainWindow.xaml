@@ -421,7 +421,7 @@
                        FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
             <StackPanel Grid.Row="5" Spacing="4" Margin="0,14,0,3">
                 <ProgressBar x:Name="ScanProgress" IsIndeterminate="False" Value="0" Maximum="100"/>
-                <TextBlock x:Name="ForegroundPriorityStatus" Text="Podgląd ma priorytet · nowe odczyty w tle wstrzymane" Visibility="Collapsed"
+                <TextBlock x:Name="ForegroundPriorityStatus" Text="Ładowanie/buforowanie ma priorytet · nowe odczyty w tle wstrzymane" Visibility="Collapsed"
                            FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 <TextBlock x:Name="AutoScanDetail" Text="Autoindeks: oczekuje" TextTrimming="CharacterEllipsis" FontSize="12"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
