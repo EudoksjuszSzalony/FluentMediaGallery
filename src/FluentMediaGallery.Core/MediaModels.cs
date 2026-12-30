@@ -69,7 +69,11 @@ public static class MediaFormats
     private static readonly HashSet<string> Photos = new(StringComparer.OrdinalIgnoreCase)
     { ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".heic", ".heif", ".avif", ".dng" };
     private static readonly HashSet<string> Videos = new(StringComparer.OrdinalIgnoreCase)
-    { ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".webm", ".mpg", ".mpeg", ".ts", ".mts", ".m2ts", ".3gp" };
+    { ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".wmv", ".webm", ".mpg", ".mpeg", ".mts", ".m2ts", ".3gp" };
+
+    // MPEG-TS download fragments are not gallery media (MTS/M2TS remain supported).
+    public static bool IsDownloadFragment(string path) =>
+        string.Equals(Path.GetExtension(path), ".ts", StringComparison.OrdinalIgnoreCase);
 
     public static MediaKind? Identify(string path)
     {

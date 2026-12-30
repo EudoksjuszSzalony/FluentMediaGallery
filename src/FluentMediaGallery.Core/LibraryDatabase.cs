@@ -155,6 +155,25 @@ public sealed class LibraryDatabase
                 await tx.CommitAsync(ct);
             }
         }
+        // Hide previously indexed TS fragments without touching source files or
+        // deleting their SQLite metadata. Works even with the NAS offline.
+        using (var version = connection.CreateCommand())
+        {
+            version.CommandText = "PRAGMA user_version;";
+            if (Convert.ToInt32(await version.ExecuteScalarAsync(ct)) < 2)
+            {
+                await using var tx = await connection.BeginTransactionAsync(ct);
+                using var migrate = connection.CreateCommand();
+                migrate.Transaction = (SqliteTransaction)tx;
+                migrate.CommandText = """
+                    UPDATE media SET missing=1
+                    WHERE missing=0 AND substr(path,-3) COLLATE NOCASE = '.ts';
+                    PRAGMA user_version=2;
+                    """;
+                await migrate.ExecuteNonQueryAsync(ct);
+                await tx.CommitAsync(ct);
+            }
+        }
     }
 
 
@@ -392,6 +411,7 @@ public sealed class LibraryDatabase
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
+            if (MediaFormats.IsDownloadFragment(file.FullPath)) continue;
             source.Value = sourceId;
             path.Value = file.FullPath;
             name.Value = file.Name;

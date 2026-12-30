@@ -87,7 +87,8 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
             ct.ThrowIfCancellationRequested();
             try
             {
-                if (!IsWithinSource(path, source.Root) || IsExcluded(path, source.Root)) continue;
+                if (!IsWithinSource(path, source.Root) || IsExcluded(path, source.Root) ||
+                    MediaFormats.IsDownloadFragment(path)) continue;
                 // Do not follow reparse points, even when the path came from a watcher.
                 var attrs = File.GetAttributes(path);
                 if ((attrs & FileAttributes.ReparsePoint) != 0) continue;

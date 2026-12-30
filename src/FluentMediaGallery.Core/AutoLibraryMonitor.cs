@@ -109,7 +109,7 @@ public sealed class AutoLibraryMonitor(DirectoryIndexer indexer) : IDisposable
 
         private void AddPath(string path)
         {
-            if (DirectoryIndexer.IsExcluded(path, Source.Root)) return;
+            if (DirectoryIndexer.IsExcluded(path, Source.Root) || MediaFormats.IsDownloadFragment(path)) return;
             lock (_gate)
             {
                 var now = DateTime.UtcNow;
@@ -171,12 +171,14 @@ public sealed class AutoLibraryMonitor(DirectoryIndexer indexer) : IDisposable
                 };
                 watcher.Deleted += (_, e) =>
                 {
-                    if (!DirectoryIndexer.IsExcluded(e.FullPath, Source.Root)) RequestFull(TimeSpan.FromMinutes(1));
+                    if (!DirectoryIndexer.IsExcluded(e.FullPath, Source.Root) &&
+                        !MediaFormats.IsDownloadFragment(e.FullPath)) RequestFull(TimeSpan.FromMinutes(1));
                 };
                 watcher.Renamed += (_, e) =>
                 {
                     AddPath(e.FullPath);
-                    if (!DirectoryIndexer.IsExcluded(e.OldFullPath, Source.Root)) RequestFull(TimeSpan.FromMinutes(1));
+                    if (!DirectoryIndexer.IsExcluded(e.OldFullPath, Source.Root) &&
+                        !MediaFormats.IsDownloadFragment(e.OldFullPath)) RequestFull(TimeSpan.FromMinutes(1));
                 };
                 watcher.Error += (_, _) =>
                 {

@@ -39,6 +39,9 @@ Check(!FavoriteRatingPolicy.IsLegacyFavorite(1), "1 star not favorite");
 Check(FavoriteRatingPolicy.IsFavorite(true, 1), "override true wins over file");
 Check(!FavoriteRatingPolicy.IsFavorite(false, 75), "override false wins over file");
 Check(MediaFormats.Identify(@"\\NAS\Photos\video.MKV") == MediaKind.Video, "UNC videos are recognized");
+Check(MediaFormats.Identify("segment.ts") is null && MediaFormats.Identify("segment.TS") is null &&
+      MediaFormats.Identify("clip.mts") == MediaKind.Video && MediaFormats.Identify("clip.m2ts") == MediaKind.Video,
+    "TS fragments excluded case-insensitively without excluding MTS/M2TS");
 
 Check(Math.Abs(CenteredZoomPolicy.Offset(800, 1000, 0, 1, 2) - 300) < 0.001,
     "zoom from centered fit to larger image keeps its center");
@@ -138,10 +141,20 @@ try
     catch (ArgumentException) { rejectedRelative = true; }
     Check(rejectedRelative, "registration rejects a relative path instead of indexing the working directory");
 
+    var segmentPath = Path.Combine(root, "segment.TS");
+    await File.WriteAllTextAsync(segmentPath, "download fragment");
     var scanner = new DirectoryIndexer(database);
     var scan = await scanner.ScanAsync(source);
     Check(scan.Completed && scan.Discovered == 2, "initial scan stores photo and video");
     Check(scan.Changed == 2 && scan.Missing == 0, "initial scan inserts only discovered media");
+    var fragmentEvent = await scanner.ScanChangesAsync(source, new[] { segmentPath });
+    Check(fragmentEvent.Completed && fragmentEvent.Changed == 0 &&
+          await database.CountMediaAsync() == 2 && File.Exists(segmentPath),
+        "targeted scan ignores TS fragments without deleting the original");
+    Check(await database.UpsertBatchAsync(source.Id, 1, new[]
+    {
+        new MediaFile(segmentPath, "segment.TS", MediaKind.Video, 17, 1000)
+    }) == 0, "direct index upsert cannot restore an excluded TS fragment");
     var unchanged = await scanner.ScanAsync(source);
     Check(unchanged.Completed && unchanged.Discovered == 2 && unchanged.Changed == 0 && unchanged.Missing == 0,
         "unchanged full scan performs no media writes");
@@ -374,14 +387,21 @@ try
             INSERT INTO media(source_id,path,file_name,kind,size,modified_ticks,
                 created_ticks,missing,rating_raw,rating_checked)
             VALUES(1,$path,'existing.jpg',1,4096,$ticks,0,0,75,1);
+            INSERT INTO media(source_id,path,file_name,kind,size,modified_ticks,
+                created_ticks,missing,rating_raw,rating_checked,favorite_override)
+            VALUES(1,$fragment,'old.TS',2,100,$ticks,0,0,99,1,1);
             """;
         cmd.Parameters.AddWithValue("$path", Path.Combine(temp, "Legacy", "existing.jpg"));
+        cmd.Parameters.AddWithValue("$fragment", Path.Combine(temp, "Legacy", "old.TS"));
         cmd.Parameters.AddWithValue("$ticks", DateTime.UtcNow.Ticks);
         await cmd.ExecuteNonQueryAsync();
     }
     var legacy = new LibraryDatabase(legacyPath);
     await legacy.InitializeAsync();
     var previous = (await legacy.GetPageAsync(0, 100)).Single();
+    Check(await legacy.CountMediaAsync() == 1 &&
+          await legacy.GetByIdAsync(2) is { FileRating: 99, FavoriteOverride: true },
+        "initialization hides legacy TS records while retaining their SQLite metadata");
     Check(previous.Name == "existing.jpg" && previous.IsFavorite &&
           previous.FileRating == 75 && previous.PixelWidth == 0,
         "existing SQLite library migrates without losing original favorites");
