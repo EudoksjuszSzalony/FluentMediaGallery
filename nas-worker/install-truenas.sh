@@ -10,6 +10,11 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 command -v docker >/dev/null
 command -v python3 >/dev/null
 docker compose version
+# TrueNAS owns the Docker service lifecycle; never start it outside middleware.
+if ! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+  echo "ERROR: Docker daemon is unavailable. Enable/start Apps in the TrueNAS UI, then rerun the installer." >&2
+  exit 1
+fi
 UID_FMG="$(id -u fmg-worker)"
 GID_FMG="$(id -g fmg-worker)"
 [[ "$UID_FMG" != 0 && "$GID_FMG" != 0 ]]

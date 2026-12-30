@@ -1,3 +1,6 @@
 **
 !Dockerfile
 !worker.py
+!web_admin.py
+!admin.html
+!admin.js
