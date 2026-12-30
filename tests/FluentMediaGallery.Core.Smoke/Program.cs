@@ -56,6 +56,8 @@ Check(portraitRows.Length == 24 && portraitRows.Take(portraitRows.Length - 1).Al
 Check(portraitSlots.Select(p => p.Index).SequenceEqual(Enumerable.Range(0, 300)) &&
       portraitSlots.All(p => p.Left + p.Width <= 2016.001),
     "river preserves order and never overflows available width");
+Check(portraitRows.All(row => Math.Abs(row.First().Left - (2016 - row.Last().Left - row.Last().Width)) < 0.0001),
+    "all river rows including the final partial row have equal side margins");
 var variedSlots = RiverRowPolicy.Pack(new[] { 9d / 16, 1d, 16d / 9, 40d, 1d / 10 }, 1000);
 Check(Math.Abs(variedSlots[0].Width / RiverRowPolicy.Height - 9d / 16) < 0.00001 &&
       variedSlots[1].Width == RiverRowPolicy.Height &&
@@ -106,6 +108,29 @@ try
         "resumed import reads only unchecked records, including unrated files");
     Check((await resumedDb.GetPageAsync(0, 300, favoritesOnly: true)).Count == 44,
         "existing four-star import is preserved");
+    // A native reader that never returns before its deadline must not block
+    // unrelated rows or be recorded as an unrated file.
+    var timeoutDb = new LibraryDatabase(Path.Combine(temp, "timeout", "library.sqlite"));
+    await timeoutDb.InitializeAsync();
+    var timeoutSource = await timeoutDb.AddSourceAsync(ratingRoot);
+    await timeoutDb.UpsertBatchAsync(timeoutSource.Id, 1, fixtures.Take(3).ToArray());
+    var releaseBlockedReader = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var boundedReader = new RatingImportService(timeoutDb, path =>
+    {
+        if (path == fixtures[0].FullPath) releaseBlockedReader.Task.GetAwaiter().GetResult();
+        return (true, (int?)75);
+    }, TimeSpan.FromSeconds(1));
+    try
+    {
+        var boundedResult = await boundedReader.ImportPendingAsync(timeoutSource.Id);
+        Check(boundedResult.Imported == 2 && boundedResult.Remaining == 1 &&
+              boundedResult.TimedOut == 1 && !boundedResult.WorkersBusy,
+            "timed-out rating remains pending while other media are saved");
+    }
+    finally { releaseBlockedReader.TrySetResult(true); }
+    Check((await timeoutDb.GetPendingRatingsAsync(sourceId: timeoutSource.Id, includeOffline: true)).Single().Path == fixtures[0].FullPath,
+        "late native result cannot overwrite the durable pending state");
+
     var oldFixture = fixtures[0];
     await resumedDb.UpsertBatchAsync(ratingSource.Id, 2,
         new[] { oldFixture with { LastWriteUtcTicks = 2000 } });
@@ -144,7 +169,11 @@ try
     var segmentPath = Path.Combine(root, "segment.TS");
     await File.WriteAllTextAsync(segmentPath, "download fragment");
     var scanner = new DirectoryIndexer(database);
-    var scan = await scanner.ScanAsync(source);
+    var scanActivities = new List<ScanActivity>();
+    var scan = await scanner.ScanAsync(source, activity: new InlineProgress<ScanActivity>(scanActivities.Add));
+    Check(scanActivities.Any(p => p.Stage == "Sprawdzanie dostępności") &&
+          scanActivities.Any(p => p.Stage == "Weryfikacja i zapis stanu" && p.Scanned == 2),
+          "full scanner publishes location and progress stages");
     Check(scan.Completed && scan.Discovered == 2, "initial scan stores photo and video");
     Check(scan.Changed == 2 && scan.Missing == 0, "initial scan inserts only discovered media");
     var fragmentEvent = await scanner.ScanChangesAsync(source, new[] { segmentPath });
@@ -470,3 +499,8 @@ finally
 }
 Console.WriteLine("ALL CORE SMOKE TESTS PASSED");
 
+
+sealed class InlineProgress<T>(Action<T> report) : IProgress<T>
+{
+    public void Report(T value) => report(value);
+}

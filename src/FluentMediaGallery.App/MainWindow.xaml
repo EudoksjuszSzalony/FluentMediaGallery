@@ -312,7 +312,7 @@
                             <ItemsControl ItemsSource="{Binding Tiles}"
                                           Width="{Binding CanvasWidth}"
                                           Height="{Binding CanvasHeight}"
-                                          HorizontalAlignment="Left">
+                                          HorizontalAlignment="Center">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
                                         <Canvas/>
@@ -417,6 +417,10 @@
                        FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
             <StackPanel Grid.Row="5" Spacing="4" Margin="0,14,0,3">
                 <ProgressBar x:Name="ScanProgress" IsIndeterminate="False" Value="0" Maximum="100"/>
+                <TextBlock x:Name="AutoScanDetail" Text="Autoindeks: oczekuje" TextTrimming="CharacterEllipsis" FontSize="12"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                <TextBlock x:Name="RatingPathStatus" Text="" TextTrimming="CharacterEllipsis" FontSize="11"
+                           Visibility="Collapsed" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 <TextBlock x:Name="OperationStatus" Text="Gotowe."
                            TextWrapping="Wrap" FontSize="12"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>

@@ -26,6 +26,16 @@ public static class RiverRowPolicy
             result.Add(new RiverPlacement(i, row, x, tileWidth));
             x += tileWidth + Gap;
         }
+        // Each row has the same left/right remainder; no scaling or reordering.
+        for (var start = 0; start < result.Count;)
+        {
+            var end = start + 1;
+            while (end < result.Count && result[end].Row == result[start].Row) end++;
+            var last = result[end - 1];
+            var inset = Math.Max(0, (width - last.Left - last.Width) / 2);
+            for (var j = start; j < end; j++) result[j] = result[j] with { Left = result[j].Left + inset };
+            start = end;
+        }
         return result;
     }
 }

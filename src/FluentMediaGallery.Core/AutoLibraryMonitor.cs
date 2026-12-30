@@ -8,7 +8,7 @@ public sealed class AutoLibraryMonitor(DirectoryIndexer indexer) : IDisposable
     private readonly Dictionary<long, State> _states = new();
     private int _cursor;
 
-    public async Task<ScanResult?> CheckAsync(IReadOnlyList<LibrarySource> sources, CancellationToken ct)
+    public async Task<ScanResult?> CheckAsync(IReadOnlyList<LibrarySource> sources, CancellationToken ct, IProgress<ScanActivity>? activity = null)
     {
         ct.ThrowIfCancellationRequested();
         var ids = sources.Select(s => s.Id).ToHashSet();
@@ -37,9 +37,11 @@ public sealed class AutoLibraryMonitor(DirectoryIndexer indexer) : IDisposable
             _cursor = (index + 1) % sources.Count;
             try
             {
+                activity?.Report(new ScanActivity(state.Source.Root, state.Source.Root,
+                    work.Full ? "Pełna kontrola" : "Sprawdzanie zdarzeń SMB"));
                 var result = work.Full
-                    ? await indexer.ScanAsync(state.Source, ct: ct)
-                    : await indexer.ScanChangesAsync(state.Source, work.Paths, ct);
+                    ? await indexer.ScanAsync(state.Source, ct: ct, activity: activity)
+                    : await indexer.ScanChangesAsync(state.Source, work.Paths, ct, activity);
                 if (work.Full)
                 {
                     state.RequestFull(result.Completed ? FullInterval : RetryInterval);

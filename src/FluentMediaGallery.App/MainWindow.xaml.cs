@@ -23,6 +23,9 @@ public sealed partial class MainWindow : Window
     private Task<ScanResult?>? _autoCheckTask;
     private CancellationTokenSource? _autoCheckCancellation;
     private bool _manualScanActive;
+    private ScanActivity? _autoActivity;
+    private long _autoActivityAt;
+    private long _autoStartedAt;
     private bool _autoRefreshPending;
     private bool _autoTreePending;
     private bool _autoTransition;
@@ -1694,6 +1697,7 @@ public sealed partial class MainWindow : Window
         {
             if (AutoIndexBox.IsChecked == true)
             {
+                AutoScanDetail.Text = "Autoindeks: oczekuje na sprawdzenie";
                 AutoIndexStatus.Text = "Auto: aktywne";
                 _autoIndexTimer.Start();
             }
@@ -1702,7 +1706,7 @@ public sealed partial class MainWindow : Window
                 _autoIndexTimer.Stop();
                 await PauseAutoCheckAsync();
                 await Task.Run(_autoMonitor.Dispose);
-                if (_isReady) AutoIndexStatus.Text = "Auto: wyłączone";
+                if (_isReady) { AutoIndexStatus.Text = "Auto: wyłączone"; AutoScanDetail.Text = "Autoindeks: wyłączony"; }
             }
         }
         finally
@@ -1712,8 +1716,20 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void RenderAutoActivity()
+    {
+        if (_autoActivity is not { } p) return;
+        var now = Environment.TickCount64;
+        var elapsed = TimeSpan.FromMilliseconds(Math.Max(0, now - _autoStartedAt));
+        var waiting = (now - _autoActivityAt) / 1000;
+        AutoIndexStatus.Text = waiting >= 10 ? $"Auto: oczekiwanie {waiting}s" : $"Auto: {p.Scanned:N0}";
+        AutoScanDetail.Text = $"Autoindeks · {p.Stage} · {p.Scanned:N0} sprawdzonych · {p.Changed:N0} zapisanych · {p.Errors:N0} błędów · {elapsed:hh\\:mm\\:ss} · {p.Path}";
+        ToolTipService.SetToolTip(AutoScanDetail, AutoScanDetail.Text);
+    }
+
     private async Task AutoIndexTickAsync()
     {
+        if (_isReady && _autoCheckTask is not null) { RenderAutoActivity(); return; }
         if (!_isReady || _autoTransition || _manualScanActive || _registeringLocation ||
             AutoIndexBox.IsChecked != true || _autoCheckTask is not null) return;
 
@@ -1748,12 +1764,24 @@ public sealed partial class MainWindow : Window
         var sources = _sources.Select(row => row.Source).ToArray();
         using var cts = new CancellationTokenSource();
         _autoCheckCancellation = cts;
-        var task = Task.Run(() => _autoMonitor.CheckAsync(sources, cts.Token), cts.Token);
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        _autoStartedAt = Environment.TickCount64;
+        _autoActivityAt = _autoStartedAt;
+        _autoActivity = null;
+        var progress = new Progress<ScanActivity>(p =>
+        {
+            if (!_isReady || !ReferenceEquals(_autoCheckCancellation, cts) || cts.IsCancellationRequested) return;
+            _autoActivity = p;
+            _autoActivityAt = Environment.TickCount64;
+            RenderAutoActivity();
+        });
+        var task = Task.Run(() => _autoMonitor.CheckAsync(sources, cts.Token, progress), cts.Token);
         _autoCheckTask = task;
         try
         {
             var result = await task;
             if (!_isReady || cts.IsCancellationRequested || result is null) return;
+            AutoScanDetail.Text = $"Autoindeks · {(result.Completed ? "zakończono" : "niepełna kontrola")} · {result.Discovered:N0} sprawdzonych · {result.Changed:N0} nowych/zm. · {result.Missing:N0} brakujących · {result.Errors:N0} błędów · {stopwatch.Elapsed.TotalSeconds:F1} s";
             if (result.Changed > 0 || result.Missing > 0)
             {
                 _autoTreePending = true;
@@ -1769,10 +1797,10 @@ public sealed partial class MainWindow : Window
                     result.RequiresReconcile || !result.Completed ? "Auto: oczekuje na kontrolę" : "Auto: aktualne";
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { if (_isReady) AutoScanDetail.Text = "Autoindeks: wstrzymano sprawdzanie."; }
         catch (Exception ex)
         {
-            if (_isReady) AutoIndexStatus.Text = "Auto: ponowię (" + ex.Message + ")";
+            if (_isReady) { AutoIndexStatus.Text = "Auto: ponowię"; AutoScanDetail.Text = "Autoindeks: " + ex.Message; }
         }
         finally
         {
@@ -1780,6 +1808,7 @@ public sealed partial class MainWindow : Window
             {
                 _autoCheckTask = null;
                 _autoCheckCancellation = null;
+                _autoActivity = null;
             }
         }
     }
@@ -1804,13 +1833,13 @@ public sealed partial class MainWindow : Window
             await PauseAutoCheckAsync();
             cts.Token.ThrowIfCancellationRequested();
             bool scanning = true;
-            var progress = new Progress<int>(n =>
+            var progress = new Progress<ScanActivity>(p =>
             {
                 if (_isReady && scanning && ReferenceEquals(_activeOperation, cts) && !cts.IsCancellationRequested)
-                    OperationStatus.Text = $"Sprawdzono {n:N0} plików · {n / Math.Max(1, stopwatch.Elapsed.TotalSeconds):N0}/s · {source.Root}";
+                    OperationStatus.Text = $"{p.Stage} · {p.Scanned:N0} plików · {p.Changed:N0} nowych/zm. · {p.Errors:N0} błędów · {p.Scanned / Math.Max(1, stopwatch.Elapsed.TotalSeconds):N0}/s · {p.Path}";
             });
             ScanResult result;
-            try { result = await Task.Run(() => _indexer.ScanAsync(source, progress, cts.Token), cts.Token); }
+            try { result = await Task.Run(() => _indexer.ScanAsync(source, ct: cts.Token, activity: progress), cts.Token); }
             finally { scanning = false; }
             if (!_isReady) return;
             _autoMonitor.MarkManualScan(result);
@@ -1849,23 +1878,31 @@ public sealed partial class MainWindow : Window
                 return;
             var percent = p.Total > 0 ? 100.0 * p.Checked / p.Total : 100;
             var eta = p.FilesPerSecond > 0 && p.Remaining / p.FilesPerSecond < 8640000
-                ? TimeSpan.FromSeconds(p.Remaining / p.FilesPerSecond).ToString("g") : "—";
+                ? TimeSpan.FromSeconds(Math.Ceiling(p.Remaining / p.FilesPerSecond)).ToString(@"d\.hh\:mm\:ss") : "—";
             OperationStatus.Text = $"Klasyfikacja: {p.Checked:N0}/{p.Total:N0} ({percent:F1}%) · " +
-                $"{p.FilesPerSecond:F0} plików/s · ETA {eta} · wątki {p.Workers} · błędy prób {p.FailedAttempts:N0}";
+                $"{p.FilesPerSecond:F0} plików/s · ETA {eta} · wątki {p.Workers} · błędy prób {p.FailedAttempts:N0} · timeout {p.TimedOut:N0}";
+            ScanProgress.IsIndeterminate = p.Total == 0;
+            ScanProgress.Value = Math.Clamp(percent, 0, 100);
+            RatingPathStatus.Text = p.TimeoutExample is not null ? "Przykładowy timeout: " + p.TimeoutExample :
+                p.CurrentPath is null ? "" : "Odczyt ocen · ostatnio rozpoczęty: " + p.CurrentPath;
+            RatingPathStatus.Visibility = p.CurrentPath is null ? Visibility.Collapsed : Visibility.Visible;
+            ToolTipService.SetToolTip(RatingPathStatus, RatingPathStatus.Text);
         }));
         try
         {
             return await Task.Run(() => _ratingImporter.ImportPendingAsync(sourceId, progress, cts.Token),
                 cts.Token);
         }
-        finally { reporting = false; }
+        finally { reporting = false; if (_isReady) RatingPathStatus.Visibility = Visibility.Collapsed; }
     }
 
     private static string RatingImportSummary(RatingImportResult result) =>
         result.Remaining == 0
             ? $"Klasyfikacja zakończona: {result.Imported:N0} nowych odczytów."
             : $"Klasyfikacja: {result.Imported:N0} nowych odczytów; " +
-              $"{result.Remaining:N0} nadal oczekuje (niedostępne pliki / błędy). Możesz wznowić.";
+              $"{result.Remaining:N0} nadal oczekuje · timeout {result.TimedOut:N0} · błędy prób {result.FailedAttempts:N0}. " +
+              (result.WorkersBusy ? "Odczyty systemowe nadal zablokowane; spróbuj później lub uruchom aplikację ponownie." : "Możesz wznowić.") +
+              (result.TimeoutExample is null ? "" : " Przykładowy timeout: " + result.TimeoutExample);
 
     private async Task RunRatingImportAsync(long? sourceId)
     {
@@ -1905,6 +1942,7 @@ public sealed partial class MainWindow : Window
         BrowseSourceButton.IsEnabled = !active;
         CancelButton.IsEnabled = active;
         ScanProgress.IsIndeterminate = active;
+        if (!active) ScanProgress.Value = 0;
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)

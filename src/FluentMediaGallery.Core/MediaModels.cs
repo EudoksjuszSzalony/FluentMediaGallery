@@ -30,11 +30,15 @@ public sealed record MediaDimension(long Id, long ModifiedUtcTicks, long Size, i
 public sealed record RatingCandidate(long Id, string Path, long ModifiedUtcTicks = 0, long Size = 0);
 public sealed record RatingReadResult(RatingCandidate Candidate, int? Rating);
 public sealed record RatingImportProgress(long Total, long Checked, long Imported, long Remaining,
-    long FailedAttempts, double FilesPerSecond, int Workers);
-public sealed record RatingImportResult(long Imported, long Remaining, long FailedAttempts);
+    long FailedAttempts, double FilesPerSecond, int Workers, long TimedOut = 0, string? CurrentPath = null, string? TimeoutExample = null);
+public sealed record RatingImportResult(long Imported, long Remaining, long FailedAttempts,
+    long TimedOut = 0, bool WorkersBusy = false, string? TimeoutExample = null);
 public sealed record FavoriteWriteCandidate(long Id, string Path, bool Favorite);
 public sealed record RatingWriteResult(bool Success, int? PersistedRating, string? Error);
 public sealed record FavoriteUpdateResult(long MediaId, bool IsFavorite, bool StoredInFile, string? Error);
+
+public sealed record ScanActivity(string Root, string Path, string Stage, int Scanned = 0,
+    int Changed = 0, int Errors = 0);
 
 public sealed record ScanResult(long SourceId, int Discovered, int Errors, bool Completed, bool Online,
     int Changed = 0, int Missing = 0, bool RequiresReconcile = false);

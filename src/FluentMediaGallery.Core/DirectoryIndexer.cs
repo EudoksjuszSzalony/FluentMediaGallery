@@ -48,8 +48,9 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
 
     // One source traversal at a time by the caller. Always run on a worker.
     public async Task<ScanResult> ScanAsync(LibrarySource source, IProgress<int>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, IProgress<ScanActivity>? activity = null)
     {
+        activity?.Report(new ScanActivity(source.Root, source.Root, "Sprawdzanie dostępności"));
         if (!Directory.Exists(source.Root))
         {
             await database.SetSourceStateAsync(source.Id, false, "Source unavailable; index preserved.", false, ct);
@@ -58,13 +59,15 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
 
         // Reading the existing index once avoids 183k individual DB queries
         // and writes. Remove observed paths from the snapshot as we enumerate.
+        activity?.Report(new ScanActivity(source.Root, source.Root, "Odczyt indeksu SQLite"));
         var unseen = await database.GetActiveScanSnapshotAsync(source.Id, ct);
         var generation = DateTime.UtcNow.Ticks;
-        var state = new Traversal(source, generation, database, unseen, progress, ct);
+        var state = new Traversal(source, generation, database, unseen, progress, ct, activity);
         await state.WalkAsync(source.Root);
         await state.FlushAsync();
         ct.ThrowIfCancellationRequested();
 
+        state.Report(source.Root, "Weryfikacja i zapis stanu", true);
         var online = Directory.Exists(source.Root);
         var completed = state.Errors == 0 && online;
         var missing = completed
@@ -79,9 +82,9 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
     // Only positive discoveries. Deleted paths and lost notifications are
     // reconciled by a later complete scan, never by File.Exists alone.
     public async Task<ScanResult> ScanChangesAsync(LibrarySource source, IReadOnlyList<string> paths,
-        CancellationToken ct = default)
+        CancellationToken ct = default, IProgress<ScanActivity>? activity = null)
     {
-        var state = new Traversal(source, DateTime.UtcNow.Ticks, database, null, null, ct);
+        var state = new Traversal(source, DateTime.UtcNow.Ticks, database, null, null, ct, activity);
         foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
@@ -90,6 +93,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
                 if (!IsWithinSource(path, source.Root) || IsExcluded(path, source.Root) ||
                     MediaFormats.IsDownloadFragment(path)) continue;
                 // Do not follow reparse points, even when the path came from a watcher.
+                state.Report(path, "Sprawdzanie zmiany");
                 var attrs = File.GetAttributes(path);
                 if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
                 var parent = Path.GetDirectoryName(path);
@@ -117,12 +121,20 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
     }
 
     private sealed class Traversal(LibrarySource source, long generation, LibraryDatabase database,
-        Dictionary<string, ScanSnapshotEntry>? unseen, IProgress<int>? progress, CancellationToken ct)
+        Dictionary<string, ScanSnapshotEntry>? unseen, IProgress<int>? progress, CancellationToken ct, IProgress<ScanActivity>? activity)
     {
         private readonly List<MediaFile> _batch = new(BatchSize);
         public int Scanned { get; private set; }
         public int Changed { get; private set; }
         public int Errors { get; set; }
+        private long _lastReport = long.MinValue;
+        public void Report(string path, string stage, bool force = false)
+        {
+            var now = Environment.TickCount64;
+            if (!force && _lastReport != long.MinValue && now - _lastReport < 500) return;
+            _lastReport = now;
+            activity?.Report(new ScanActivity(source.Root, path, stage, Scanned, Changed, Errors));
+        }
 
         public async Task ObserveAsync(MediaFile file)
         {
@@ -133,6 +145,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
                 if (_batch.Count >= BatchSize) await FlushAsync();
             }
             if (Scanned % BatchSize == 0) progress?.Report(Scanned);
+            Report(file.FullPath, "Sprawdzanie plików");
         }
 
         public async Task FlushAsync()
@@ -149,6 +162,7 @@ public sealed class DirectoryIndexer(LibraryDatabase database)
             while (queue.TryPop(out var directory))
             {
                 ct.ThrowIfCancellationRequested();
+                Report(directory, "Przeszukiwanie katalogu");
                 try
                 {
                     // Windows directory enumeration already carries attributes,
