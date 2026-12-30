@@ -1,0 +1,65 @@
+# TrueNAS SCALE managed deployment + WebGUI
+
+Run from a checkout of the public repository, on the TrueNAS host as root.
+Example (replace paths and labels with your explicitly selected real paths):
+
+```bash
+bash nas-worker/install-truenas.sh /mnt/apps/fmg \
+  important=/mnt/POOL/SHARE/important \
+  downloads=/mnt/POOL/SHARE/downloads
+```
+
+Prerequisites: existing dedicated app dataset, existing local non-root
+`fmg-worker` user/group, read/list/traverse access on selected media roots and
+modify access on the app dataset. Docker Compose, Python 3 and runuser must be
+available. No automatic changes to ACLs, ownership of media, passwords, or NAS
+network settings. The installer writes one small .fmg-root-id file to each
+explicitly selected media directory if absent; existing markers are preserved.
+It builds the image and runs a permission preflight as the real container UID/GID
+before starting the service. Inaccessible descendants can still cause incomplete
+scans; inspect worker status instead of granting broader permissions.
+
+The installer generates compose.generated.json locally: host paths are not
+environment variables and are not pushed to GitHub. All selected media are
+separately mounted read-only, no Docker socket/host root/privileged mode.
+Config, state and backups are writable; the secrets bind is read-only.
+The existing config, tokens and database are not overwritten on reinstall.
+Use all the previous mount IDs/paths plus a new one to extend the allowlist.
+
+The loopback-only GUI is at http://127.0.0.1:8766/. Access using an SSH
+local-forward through an **existing authorized SSH account** or a trusted
+HTTPS reverse proxy; no direct unauthenticated LAN exposure or certificate
+verification bypass. Do not enable SSH for the worker account.
+On the client, for example:
+
+```sh
+ssh -N -L 8766:127.0.0.1:8766 admin@TRUENAS
+```
+
+Open http://127.0.0.1:8766/ while the tunnel is active. Retrieve the admin token
+locally from the NAS (root): `cat /mnt/apps/fmg/secrets/admin-token`.
+Do not paste tokens in chat or commit them. The separate API token is stored
+at secrets/api-token. The API token cannot modify admin configuration.
+
+The GUI can enable/disable sources, add a new stable root ID for a marked
+subdirectory under an approved mount, change scan/backup intervals and view
+status/counts. Edits are saved atomically to config/worker.json; the service
+reloads after its current operation. A disabled root remains in SQLite and is
+reported incomplete/disabled; no deletion events are synthesized. To replace
+a root, disable it and add a new ID with a distinct marker, never reuse a
+previous root ID for a different path. Parent and child may not be enabled
+simultaneously. New absolute host paths require a deliberate installer rerun
+with the prior mount arguments plus the new path. Docker does not provide
+safe dynamic access to arbitrary host directories solely through an unprivileged
+WebGUI. The GUI cannot mount the host filesystem or create markers.
+
+View logs and manual backup using:
+
+```sh
+docker compose --project-name fmg-worker -f /mnt/apps/fmg/compose.generated.json logs --tail=100
+docker compose --project-name fmg-worker -f /mnt/apps/fmg/compose.generated.json exec fmg-worker python /app/worker.py backup --out /backups
+```
+
+Backups are local, then should be copied to independent storage. Keep
+secrets, the local generated Compose file and mount catalog backed up separately.
+No Windows client integration yet. Test on a small selected root first.

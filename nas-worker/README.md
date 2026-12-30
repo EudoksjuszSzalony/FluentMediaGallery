@@ -5,6 +5,10 @@ It reads only configured roots; it does not read media contents, ratings or thum
 and never writes to media. It does not expose media downloads. It excludes .ts
 download fragments. SQLite WAL state stays on TrueNAS; no MariaDB/PostgreSQL dependency.
 
+## Managed TrueNAS installation and WebGUI
+
+For automated installation, explicit read-only mounts, local JSON configuration and the authenticated browser administration panel, see [TRUENAS-INSTALL.md](TRUENAS-INSTALL.md). The manual Compose examples below still work without WebGUI.
+
 ## Deployment prerequisites
 
 Use a dedicated local dataset for state, config and backups, outside the monitored

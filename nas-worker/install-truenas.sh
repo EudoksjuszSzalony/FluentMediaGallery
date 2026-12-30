@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Run as root on TrueNAS SCALE. Explicitly selected host paths only.
+set -euo pipefail
+if [[ $EUID -ne 0 || $# -lt 2 ]]; then
+  echo "Usage (root): $0 /mnt/apps/fmg important=/mnt/pool/path downloads=/mnt/pool/path" >&2
+  exit 2
+fi
+BASE=$1; shift
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+command -v docker >/dev/null
+command -v python3 >/dev/null
+docker compose version
+UID_FMG="$(id -u fmg-worker)"
+GID_FMG="$(id -g fmg-worker)"
+[[ "$UID_FMG" != 0 && "$GID_FMG" != 0 ]]
+[[ -d "$BASE" && ! -L "$BASE" ]]
+BASE="$(realpath -e -- "$BASE")"
+[[ "$BASE" == /mnt/* ]]
+# All directories below are dedicated app data, never media.
+runuser -u fmg-worker -- mkdir -p -- "$BASE/config" "$BASE/state" "$BASE/backups"
+mkdir -p -- "$BASE/secrets"
+export FMG_BASE="$BASE" FMG_CODE="$HERE" UID_FMG GID_FMG
+python3 - "$@" <<'PY'
+import json, os, re, secrets, sys, tempfile
+from pathlib import Path
+base=Path(os.environ["FMG_BASE"])
+uid,gid=int(os.environ["UID_FMG"]),int(os.environ["GID_FMG"])
+def atomic(path, content, owner=None, exclusive=False):
+    if path.is_symlink(): raise RuntimeError(f"Unexpected symlink: {path}")
+    if exclusive and path.exists(): return
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".fmg-")
+    try:
+        with os.fdopen(fd,"w") as f:
+            if owner: os.fchown(f.fileno(),*owner)
+            f.write(content); f.flush(); os.fsync(f.fileno())
+        if exclusive:
+            # Never replace an existing secret or marker.
+            os.link(tmp,path)
+        else:
+            os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+def dump(obj): return json.dumps(obj,indent=2)+"\n"
+for name in ("config","state","backups","secrets"):
+    p=base/name
+    if p.is_symlink() or not p.is_dir(): raise RuntimeError(f"Invalid app directory: {p}")
+mounts=[]; roots=[]; volumes=[]
+seen=set()
+prior=base/"secrets/mounts.json"
+old_mounts=json.loads(prior.read_text())["mounts"] if prior.exists() else []
+for arg in sys.argv[1:]:
+    rid, sep, raw=arg.partition("=")
+    if not sep or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",rid) or rid in seen:
+        raise ValueError("Invalid/duplicate source ID")
+    seen.add(rid)
+    src=Path(raw)
+    if not src.is_absolute() or src.resolve(strict=True)!=src or not src.is_dir() or not str(src).startswith("/mnt/"):
+        raise ValueError(f"Source must be a real canonical /mnt directory: {src}")
+    if src==base or base in src.parents or src in base.parents:
+        raise ValueError("Media and app directories must not overlap")
+    if any(src==Path(m["host"]) or src in Path(m["host"]).parents or Path(m["host"]) in src.parents for m in mounts):
+        raise ValueError("Host mounts must not overlap")
+    dst="/media/"+rid
+    # Keep path-to-mount mapping stable across reinstall.
+    for old in old_mounts:
+        if old["path"]==dst and old["host"]!=str(src):
+            raise ValueError("Do not reuse a mount ID for a different host path")
+    mounts.append({"path":dst,"host":str(src),"label":rid})
+    volumes.append({"type":"bind","source":str(src),"target":dst,"read_only":True,"bind":{"create_host_path":False}})
+if any(old not in mounts for old in old_mounts):
+    raise ValueError("Reinstall must retain existing mounts; disable a source in WebGUI instead")
+for m in mounts:
+    src=Path(m["host"])
+    marker=src/".fmg-root-id"
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise ValueError("Invalid marker")
+    if not marker.exists():
+        # This is the only intentional modification inside selected media roots.
+        # Existing media and ACLs are unchanged.
+        with marker.open("x",encoding="utf-8") as f: f.write(secrets.token_hex(24)+"\n")
+    identity=marker.read_text().strip()
+    if not identity: raise ValueError("Empty marker")
+    roots.append({"id":m["label"],"path":m["path"],"marker":identity,"enabled":True})
+if len({r["marker"] for r in roots})!=len(roots): raise ValueError("Duplicate root markers")
+config=base/"config/worker.json"
+if not config.exists():
+    atomic(config,dump({"roots":roots,"reconcile_seconds":1800,"backup_seconds":86400}),(uid,gid),exclusive=True)
+for name in ("api-token","admin-token"):
+    atomic(base/"secrets"/name,secrets.token_hex(32)+"\n",(uid,gid),exclusive=True)
+atomic(prior,dump({"mounts":mounts}),(uid,gid))
+for name in ("config","state","backups","secrets"):
+    volumes.append({"type":"bind","source":str(base/name),"target":"/"+name,"read_only":name=="secrets","bind":{"create_host_path":False}})
+compose={"services":{"fmg-worker":{
+    "build":{"context":os.environ["FMG_CODE"]},"restart":"unless-stopped",
+    "user":f"{uid}:{gid}","read_only":True,"cap_drop":["ALL"],
+    "security_opt":["no-new-privileges:true"],"tmpfs":["/tmp"],
+    "ports":["127.0.0.1:8766:8766"],"volumes":volumes,
+    "command":["serve","--host","0.0.0.0","--token-file","/secrets/api-token","--admin-token-file","/secrets/admin-token","--mount-catalog","/secrets/mounts.json","--backup-dir","/backups"]
+}}}
+atomic(base/"compose.generated.json",dump(compose))
+PY
+DC=(docker compose --project-name fmg-worker -f "$BASE/compose.generated.json")
+"${DC[@]}" config --quiet
+"${DC[@]}" build
+# Test direct bind mounts under the real container identity. Never change host
+# media ACLs or run as root inside the container to work around failures.
+"${DC[@]}" run --rm --no-deps --entrypoint python fmg-worker -c '
+import json, os
+from pathlib import Path
+from worker import load_config, root_ok
+cfg=load_config(Path("/config/worker.json"))
+catalog=json.loads(Path("/secrets/mounts.json").read_text())
+for mount in catalog["mounts"]:
+    p=Path(mount["path"])
+    with os.scandir(p) as entries: next(entries,None)
+    assert os.access(p,os.R_OK|os.X_OK), f"Cannot read mount {p}"
+    assert not os.access(p,os.W_OK), f"Media mount unexpectedly writable {p}"
+for root in cfg["roots"]:
+    if root.get("enabled",True):
+        assert root_ok(root), "Marker inaccessible: "+root["path"]
+for p in ("/config","/state","/backups"):
+    assert os.access(p,os.W_OK|os.X_OK), f"App directory cannot be written: {p}"
+for p in ("/secrets/api-token","/secrets/admin-token"):
+    assert len(Path(p).read_text().strip())>=32
+print("PASS: direct media mounts, root markers and app permissions")
+'
+"${DC[@]}" up -d --no-build
+"${DC[@]}" ps
+echo "Admin: http://127.0.0.1:8766/ (SSH tunnel or trusted TLS reverse proxy only)"
+echo "Admin credential stored in $BASE/secrets/admin-token; API credential separate."
+echo "Logs: docker compose --project-name fmg-worker -f '$BASE/compose.generated.json' logs --tail=100"

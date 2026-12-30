@@ -57,13 +57,15 @@ def locked_state(state):
 def load_config(path):
     cfg = json.loads(path.read_text(encoding="utf-8"))
     roots = cfg["roots"]
-    if not isinstance(roots, list) or not roots:
-        raise ValueError("Configure at least one root")
+    if not isinstance(roots, list):
+        raise ValueError("Roots must be a list")
     ids = set()
     for r in roots:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", r["id"]) or r["id"] in ids:
             raise ValueError("Invalid/duplicate root id")
         ids.add(r["id"])
+        if not isinstance(r.get("enabled", True), bool):
+            raise ValueError("Invalid enabled flag")
         # The marker is created explicitly by the administrator, not this worker.
         # It prevents an empty/unmounted underlying directory from looking valid.
         r["path"] = str(Path(r["path"]))
@@ -74,7 +76,7 @@ def load_config(path):
         r["path"] = str(a)
         for other in roots[:i]:
             b = Path(other["path"])
-            if a == b or a in b.parents or b in a.parents:
+            if a == b or (r.get("enabled", True) and other.get("enabled", True) and (a in b.parents or b in a.parents)):
                 raise ValueError("Overlapping roots are not supported")
     if len({r["marker"] for r in roots}) != len(roots):
         raise ValueError("Root markers must be unique")
@@ -304,11 +306,13 @@ class Watcher:
     def close(self):
         os.close(self.fd)
 
-def make_handler(journal, token):
+def make_handler(journal, token, admin=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass  # no path/token logging
         def do_GET(self):
+            if admin is not None and admin.handle_get(self):
+                return
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
                 return self.reply(401, {"error": "unauthorized"})
             try:
@@ -317,6 +321,9 @@ def make_handler(journal, token):
                 self.reply(code, payload)
             except (ValueError, sqlite3.Error):
                 self.reply(400, {"error": "invalid_request_or_busy"})
+        def do_POST(self):
+            if admin is None or not admin.handle_post(self):
+                self.reply(404, {"error": "unknown_endpoint"})
         def reply(self, code, payload):
             data = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode()
             self.send_response(code)
@@ -398,13 +405,21 @@ def serve(args, cfg):
     token = args.token_file.read_text(encoding="utf-8").strip()
     if len(token) < 32 or not token.isascii():
         raise ValueError("Token must be at least 32 ASCII characters")
-    roots = {r["id"]: r for r in cfg["roots"]}
+    all_roots = {r["id"]: r for r in cfg["roots"]}
+    roots = {rid: r for rid, r in all_roots.items() if r.get("enabled", True)}
     with locked_state(args.state):
-        journal = Journal(args.state / "journal.sqlite", roots.values())
+        journal = Journal(args.state / "journal.sqlite", all_roots.values())
+        for rid, root in all_roots.items():
+            if rid not in roots:
+                journal.gap(root, "disabled by administrator")
         for root in roots.values():
             journal.gap(root, "worker restarted; reconciliation required")
         watcher = Watcher()
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(journal, token))
+        admin = None
+        if args.admin_token_file and args.mount_catalog:
+            from web_admin import Admin
+            admin = Admin(args.config, args.admin_token_file, args.mount_catalog, journal)
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(journal, token, admin))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         due = {rid: 0.0 for rid in roots}
         pending = set()
@@ -415,6 +430,8 @@ def serve(args, cfg):
             last_backup = max((p.stat().st_mtime for p in previous), default=0)
         try:
             while True:
+                if admin is not None and admin.reload.is_set():
+                    return True
                 now = time.monotonic()
                 for rid in roots:
                     if now >= due[rid]:
@@ -444,9 +461,14 @@ def serve(args, cfg):
                     if not journal.upsert(roots[rid], rel):
                         due[rid] = min(due[rid], time.monotonic() + 2)
                 pending.clear()
+                if admin is not None and admin.reload.is_set():
+                    return True
                 if args.backup_dir and time.time() - last_backup >= max(3600, int(cfg.get("backup_seconds", 86400))):
                     try:
-                        LOG.info("Backup: %s", backup(journal.path, args.config, args.backup_dir).name)
+                        with admin.lock if admin is not None else contextlib.nullcontext():
+                            if admin is not None and admin.reload.is_set():
+                                return True
+                            LOG.info("Backup: %s", backup(journal.path, args.config, args.backup_dir).name)
                     except (OSError, sqlite3.Error, RuntimeError) as e:
                         LOG.error("Backup failed: %s", type(e).__name__)
                         last_backup = time.time() - max(3600, int(cfg.get("backup_seconds", 86400))) + 300
@@ -467,6 +489,8 @@ def main():
     run.add_argument("--port", type=int, default=8766)
     run.add_argument("--token-file", type=Path, default=Path("/config/token"))
     run.add_argument("--backup-dir", type=Path)
+    run.add_argument("--admin-token-file", type=Path)
+    run.add_argument("--mount-catalog", type=Path)
     b = sub.add_parser("backup")
     b.add_argument("--out", type=Path, required=True)
     r = sub.add_parser("restore")
@@ -480,6 +504,7 @@ def main():
             raise FileNotFoundError("Worker database not found")
         print(backup(args.state / "journal.sqlite", args.config, args.out))
     else:
-        serve(args, load_config(args.config))
+        while serve(args, load_config(args.config)):
+            LOG.info("Configuration updated; reopening worker")
 if __name__ == "__main__":
     main()
