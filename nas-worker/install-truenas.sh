@@ -15,6 +15,11 @@ if ! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
   echo "ERROR: Docker daemon is unavailable. Enable/start Apps in the TrueNAS UI, then rerun the installer." >&2
   exit 1
 fi
+# Never start a second worker on the same live state when Apps manages it.
+if [[ -n "$(docker ps -a --filter label=com.docker.compose.project=ix-fmg-worker --format '{{.ID}}')" ]]; then
+  echo "ERROR: TrueNAS Apps manages fmg-worker. Use prepare-truenas-app.sh then edit the existing Apps YAML." >&2
+  exit 1
+fi
 UID_FMG="$(id -u fmg-worker)"
 GID_FMG="$(id -g fmg-worker)"
 [[ "$UID_FMG" != 0 && "$GID_FMG" != 0 ]]

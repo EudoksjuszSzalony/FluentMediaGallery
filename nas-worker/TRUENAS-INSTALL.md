@@ -88,3 +88,48 @@ For rotation, rerun with the new pair. Keep the existing CA trust chain and
 restrict network access to the intended LAN/VPN. The existing loopback HTTP
 mode remains the default if no HTTPS was configured. Actual TrueNAS TLS
 deployment remains to test.
+
+## Move an existing standalone deployment into TrueNAS Apps
+A Compose project started in the shell is not registered in TrueNAS Apps.
+TrueNAS Containers is a different subsystem. To use the Apps UI, prepare an
+app definition from the existing local deployment:
+
+```bash
+git -C /mnt/apps/fmg/deployment pull --ff-only origin develop
+bash /mnt/apps/fmg/deployment/nas-worker/prepare-truenas-app.sh /mnt/apps/fmg
+cat /mnt/apps/fmg/truenas-app.generated.yaml
+```
+
+This builds a versioned local image and generates a Compose-compatible JSON/YAML
+definition with the existing mounts, command, port/TLS, UID/GID and permissions;
+no container is stopped. It sets pull_policy: never because the image is local,
+not published to a registry. Verify the generated configuration before cutover.
+Do not start two worker processes on the same state directory.
+
+1. With the standalone worker still running, make a manual consistent backup:
+   `docker compose --project-name fmg-worker -f /mnt/apps/fmg/compose.generated.json exec fmg-worker python /app/worker.py backup --out /backups`.
+2. Stop only the standalone container (do not remove volumes or image):
+   `docker compose --project-name fmg-worker -f /mnt/apps/fmg/compose.generated.json stop`.
+3. In TrueNAS Apps > Discover Apps > menu > Install via YAML, name the app
+   exactly fmg-worker and paste the complete generated YAML/JSON. Save.
+4. Verify status, authentication, existing media counts and stream, and Windows
+   synchronization. The installer does not change host data or tokens.
+5. If Apps rejects the local image or startup fails, stop/remove the new app
+   definition without deleting any host-path data, then restart the original
+   stopped standalone container using its original compose.generated.json.
+   Retain the old container until the new instance is verified.
+
+For subsequent updates under Apps, pull develop, rerun prepare-truenas-app.sh,
+then edit the existing Apps YAML to use the newly built image tag rather than
+running the standalone installer again. A new NAS certificate/bind configuration
+requires intentional updating of the generated deployment. Local images require
+rebuilding after Docker image-store loss; persist application state and backup
+separately. Actual Apps deployment and middleware handling of local image
+pull_policy have not yet been verified on TrueNAS.
+
+WebGUI administrator login can be remembered for 30 days on a trusted device.
+The browser stores a signed HttpOnly session cookie, not the raw administrator
+token. Logout clears that browser's cookie; a copied valid session expires or
+is invalidated by changing the administrator token. Use HTTPS for normal LAN
+access. The API key is revealed only by the authenticated admin page, with a
+show/hide and copy action. It cannot grant admin authentication.

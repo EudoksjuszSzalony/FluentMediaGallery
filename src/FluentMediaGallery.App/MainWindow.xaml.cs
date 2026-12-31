@@ -24,6 +24,9 @@ public sealed partial class MainWindow : Window
     private int _nasRoundRobin;
     private bool _nasSettingsBusy;
     private readonly DispatcherQueueTimer _autoIndexTimer;
+    private readonly DispatcherQueueTimer _autoUiRefreshTimer;
+    private bool _autoUiRefreshActive;
+    private long _nextAutoRefreshAt;
     private readonly DispatcherQueueTimer _priorityStatusTimer;
     private Task<ScanResult?>? _autoCheckTask;
     private CancellationTokenSource? _autoCheckCancellation;
@@ -113,6 +116,11 @@ public sealed partial class MainWindow : Window
         _autoIndexTimer.Interval = TimeSpan.FromSeconds(5);
         _autoIndexTimer.IsRepeating = true;
         _autoIndexTimer.Tick += async (_, _) => await AutoIndexTickAsync();
+        _autoUiRefreshTimer = _uiDispatcher.CreateTimer();
+        _autoUiRefreshTimer.Interval = TimeSpan.FromMilliseconds(500);
+        _autoUiRefreshTimer.IsRepeating = true;
+        _autoUiRefreshTimer.Tick += async (_, _) => await FlushAutomaticViewAsync();
+        _autoUiRefreshTimer.Start();
         _priorityStatusTimer = _uiDispatcher.CreateTimer();
         _priorityStatusTimer.Interval = TimeSpan.FromMilliseconds(250);
         _priorityStatusTimer.IsRepeating = true;
@@ -137,6 +145,7 @@ public sealed partial class MainWindow : Window
             ++_timelineSeekVersion;
             _activeOperation?.Cancel();
             _autoIndexTimer.Stop();
+            _autoUiRefreshTimer.Stop();
             _priorityStatusTimer.Stop();
             _autoCheckCancellation?.Cancel();
             var running = _autoCheckTask;
@@ -159,6 +168,7 @@ public sealed partial class MainWindow : Window
         {
             await _database.InitializeAsync();
             _nasMappings = NasWorkerPreferences.Load();
+            _autoIndexTimer.Interval = TimeSpan.FromSeconds(_nasMappings.Count > 0 ? 2 : 5);
             _isReady = true;
             await ReloadSourcesAsync();
             await LoadSavedViewAsync();
@@ -570,6 +580,7 @@ public sealed partial class MainWindow : Window
                 _pagingBoundaryArmed = true;
                 GalleryLoadingOverlay.Visibility = Visibility.Collapsed;
                 OperationStatus.Text = "Błąd odczytu galerii: " + ex.Message;
+                if (automatic) { _autoRefreshPending = true; _nextAutoRefreshAt = Environment.TickCount64 + 3000; }
             }
         }
         finally
@@ -1875,6 +1886,42 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // Independent of the discovery timer. A long NAS/SMB check must not
+    // prevent publishing an already committed change to the visible gallery.
+    private async Task FlushAutomaticViewAsync()
+    {
+        if (!_isReady || _autoUiRefreshActive || _autoTransition || _nasSettingsBusy ||
+            _manualScanActive || _registeringLocation || _loadingPage || _loadingMore ||
+            _suppressScrollPaging || _timelineDragging || _openViewers.Count != 0 ||
+            Environment.TickCount64 < _nextAutoRefreshAt ||
+            Environment.TickCount64 - _lastGalleryMovement < 700 ||
+            (!_autoRefreshPending && !_autoTreePending)) return;
+        _autoUiRefreshActive = true;
+        try
+        {
+            // Publish media first. Rebuilding the folder tree can be expensive
+            // on a large library; it must not block a pending gallery refresh.
+            if (_autoRefreshPending)
+            {
+                _autoRefreshPending = false;
+                await LoadPageAsync(automatic: true);
+            }
+            else if (_autoTreePending)
+            {
+                _autoTreePending = false;
+                await ReloadSourcesAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            _autoRefreshPending = _autoTreePending = true;
+            _nextAutoRefreshAt = Environment.TickCount64 + 3000;
+            if (_isReady) AutoIndexStatus.Text = "Auto: ponowienie widoku";
+            if (_isReady) AutoScanDetail.Text = "Odświeżanie: " + ex.Message;
+        }
+        finally { _autoUiRefreshActive = false; }
+    }
+
     private async Task AutoIndexTickAsync()
     {
         if (_isReady && ForegroundMediaPriority.IsActive)
@@ -1886,32 +1933,6 @@ public sealed partial class MainWindow : Window
         if (!_isReady || _nasSettingsBusy || _autoTransition || _manualScanActive || _registeringLocation ||
             AutoIndexBox.IsChecked != true || _autoCheckTask is not null) return;
 
-        // Only refresh while the user is not scrolling; changes are already
-        // persisted independently of this UI notification.
-        if ((_autoRefreshPending || _autoTreePending) && !_loadingPage && !_loadingMore &&
-            !_suppressScrollPaging && !_timelineDragging && _openViewers.Count == 0 &&
-            Environment.TickCount64 - _lastGalleryMovement >= 1200)
-        {
-            var refresh = _autoRefreshPending;
-            var tree = _autoTreePending;
-            _autoRefreshPending = _autoTreePending = false;
-            _autoTransition = true;
-            AutoIndexBox.IsEnabled = false;
-            try
-            {
-                if (tree) await ReloadSourcesAsync();
-                if (refresh && _isReady) await LoadPageAsync(automatic: true);
-            }
-            catch (Exception ex)
-            {
-                if (_isReady) AutoIndexStatus.Text = "Auto: " + ex.Message;
-            }
-            finally
-            {
-                _autoTransition = false;
-                if (_isReady) AutoIndexBox.IsEnabled = true;
-            }
-        }
         if (!_isReady || _manualScanActive || _registeringLocation || AutoIndexBox.IsChecked != true) return;
 
         var sources = _sources.Select(row => row.Source).ToArray();
@@ -1938,8 +1959,8 @@ public sealed partial class MainWindow : Window
             if (result.Changed > 0 || result.Missing > 0)
             {
                 _autoTreePending = true;
-                if (_appliedContext?.SourceId is null || _appliedContext.SourceId == result.SourceId)
-                    _autoRefreshPending = true;
+                // Refresh the current query even if the user's selection changed while syncing.
+                _autoRefreshPending = true;
                 AutoIndexStatus.Text = $"{(_nasMappings.ContainsKey(result.SourceId) ? "NAS" : "Auto")}: +/zm. {result.Changed:N0}, brak {result.Missing:N0}";
             }
             else
@@ -1983,7 +2004,7 @@ public sealed partial class MainWindow : Window
 
     private async void NasWorker_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isReady || _nasSettingsBusy || _autoTransition || _manualScanActive || _registeringLocation) return;
+        if (!_isReady || _nasSettingsBusy || _autoUiRefreshActive || _autoTransition || _manualScanActive || _registeringLocation) return;
         var source = _sources.FirstOrDefault(row => row.Source.Id == _selectedSourceId)?.Source;
         if (source is null)
         {
@@ -2032,6 +2053,7 @@ public sealed partial class MainWindow : Window
             }
             NasWorkerPreferences.Save(next);
             _nasMappings = next;
+            _autoIndexTimer.Interval = TimeSpan.FromSeconds(_nasMappings.Count > 0 ? 2 : 5);
             _autoMonitor.Dispose();
             OperationStatus.Text = action==ContentDialogResult.Secondary
                 ? "NAS wyłączony dla źródła; powrót do kontroli SMB."

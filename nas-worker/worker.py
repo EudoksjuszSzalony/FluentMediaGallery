@@ -419,7 +419,7 @@ def serve(args, cfg):
         admin = None
         if args.admin_token_file and args.mount_catalog:
             from web_admin import Admin
-            admin = Admin(args.config, args.admin_token_file, args.mount_catalog, journal)
+            admin = Admin(args.config, args.admin_token_file, args.mount_catalog, journal, api_token=token)
         server = ThreadingHTTPServer((args.host, args.port), make_handler(journal, token, admin))
         if args.tls_cert and args.tls_key:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -1,19 +1,20 @@
 "use strict";
 const $=id=>document.getElementById(id);
-let token="";
+
 const msg=text=>$("message").textContent=text;
-async function api(body){
-  const headers={Authorization:"Bearer "+token};
-  const options={headers,cache:"no-store"};
+async function api(body,path="/admin/config",credential=""){
+  const headers={};
+  if(credential)headers.Authorization="Bearer "+credential;
+  const options={headers,cache:"no-store",credentials:"same-origin"};
   if(body){options.method="POST";headers["Content-Type"]="application/json";options.body=JSON.stringify(body);}
-  const res=await fetch("/admin/config",options);
+  const res=await fetch(path,options);
   const data=await res.json();
-  if(!res.ok)throw Error(data.error||String(res.status));
+  if(!res.ok){const error=Error(data.error||String(res.status));error.status=res.status;throw error;}
   return data;
 }
 async function refresh(){
   try{
-    const d=await api();$("panel").hidden=false;$("refresh").disabled=false;
+    const d=await api();$("panel").hidden=false;$("refresh").disabled=false;$("logout").hidden=false;$("loginForm").hidden=true;
     const rows=$("sources");rows.replaceChildren();
     for(const root of d.config.roots){
       const state=d.status.roots.find(x=>x.id===root.id)||{};
@@ -31,14 +32,48 @@ async function refresh(){
     if(!$("path").value)$("path").value=sel.value;
     $("reconcile").value=d.config.reconcile_seconds??1800;$("backup").value=d.config.backup_seconds??86400;
     msg(d.reloading?"Zapisano; worker przeładuje konfigurację po bieżącej operacji.":"Połączono.");
-  }catch(e){msg(e.message);}
+  }catch(e){if(e.status===401){signedOut();msg("Zaloguj się tokenem administratora.");}else msg(e.message);}
 }
 async function change(body){
   try{await api(body);msg("Zapisano. Worker przeładuje konfigurację po bieżącej operacji. Odśwież za chwilę.");}
   catch(e){msg(e.message);}
 }
-$("login").onclick=()=>{token=$("token").value.trim();$("token").value="";refresh();};
+function signedOut(){
+  $("panel").hidden=true;$("refresh").disabled=true;
+  $("logout").hidden=true;$("loginForm").hidden=false;$("apiKey").value="";
+  $("apiKey").type="password";$("showKey").textContent="Pokaż";$("copyKey").disabled=true;
+}
+$("loginForm").onsubmit=async e=>{
+  e.preventDefault();
+  $("login").disabled=true;
+  try {
+    await api({remember:$("remember").checked},"/admin/login",$("token").value.trim());
+    $("token").value="";
+    await refresh();
+  } catch(e){msg(e.status===401?"Nieprawidłowy token administratora.":e.message);}
+  finally{$("login").disabled=false;}
+};
+$("logout").onclick=async()=>{
+  try{await api({},"/admin/logout");signedOut();msg("Wylogowano.");}
+  catch(e){msg(e.message);}
+};
+$("showKey").onclick=async()=>{
+  try{
+    if($("apiKey").type==="text"){
+      $("apiKey").type="password";$("apiKey").value="";$("showKey").textContent="Pokaż";$("copyKey").disabled=true;return;
+    }
+    const data=await api(null,"/admin/keys");
+    if(!data.api_token)throw Error("Brak skonfigurowanego tokenu API.");
+    $("apiKey").value=data.api_token;$("apiKey").type="text";$("showKey").textContent="Ukryj";$("copyKey").disabled=false;
+  }catch(e){msg(e.message);}
+};
+$("copyKey").onclick=async()=>{
+  try{await navigator.clipboard.writeText($("apiKey").value);msg("Skopiowano token API.");}
+  catch(e){$("apiKey").select();msg("Skopiuj zaznaczony token ręcznie.");}
+};
 $("refresh").onclick=refresh;
 $("mount").onchange=()=>{$("path").value=$("mount").value;};
 $("add").onclick=()=>change({action:"add",id:$("rid").value.trim(),path:$("path").value.trim()});
 $("save").onclick=()=>change({action:"intervals",reconcile_seconds:Number($("reconcile").value),backup_seconds:Number($("backup").value)});
+
+refresh(); // Restore remembered signed session automatically.

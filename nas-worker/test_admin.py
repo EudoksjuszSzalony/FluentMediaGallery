@@ -27,7 +27,7 @@ class AdminTests(unittest.TestCase):
         self.journal=worker.Journal(self.base/"db.sqlite",self.roots)
         (self.media/"test.jpg").write_bytes(b"test")
         self.assertTrue(self.journal.scan(self.roots[0]))
-        self.admin=Admin(self.cfg,self.token,self.catalog,self.journal)
+        self.admin=Admin(self.cfg,self.token,self.catalog,self.journal,api_token='api-secret')
     def tearDown(self):
         self.temp.cleanup()
     def test_toggle_preserves_identity_and_database(self):
@@ -69,6 +69,50 @@ class AdminTests(unittest.TestCase):
             with urllib.request.urlopen(req) as r:
                 self.assertEqual(r.status,202)
             self.assertEqual(worker.load_config(self.cfg)["reconcile_seconds"],120)
+        finally:
+            server.shutdown(); server.server_close(); t.join()
+
+
+    def test_remembered_session_and_key_auth(self):
+        server=ThreadingHTTPServer(("127.0.0.1",0),worker.make_handler(self.journal,"api-secret",self.admin))
+        t=threading.Thread(target=server.serve_forever)
+        t.start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        try:
+            def post(path, headers, body=b'{}'):
+                return urllib.request.urlopen(urllib.request.Request(url+path,data=body,
+                    headers={"Content-Type":"application/json",**headers}))
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(url+"/admin/keys")
+            self.assertEqual(e.exception.code,401)
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(url+"/admin/keys",headers={"Authorization":"Bearer api-secret"}))
+            self.assertEqual(e.exception.code,401)
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                post("/admin/login",{"Authorization":"Bearer "+self.secret,"Origin":"http://evil.example"},b'{"remember":true}')
+            self.assertEqual(e.exception.code,403)
+            with post("/admin/login",{"Authorization":"Bearer "+self.secret,"Origin":url},b'{"remember":true}') as r:
+                cookie=r.headers["Set-Cookie"]
+                self.assertIn("HttpOnly",cookie)
+                self.assertIn("SameSite=Strict",cookie)
+                self.assertIn("Max-Age=2592000",cookie)
+                self.assertNotIn(self.secret,cookie)
+            headers={"Cookie":cookie.split(";",1)[0]}
+            with urllib.request.urlopen(urllib.request.Request(url+"/admin/config",headers=headers)) as r:
+                self.assertNotIn("api_token",json.load(r))
+            with urllib.request.urlopen(urllib.request.Request(url+"/admin/keys",headers=headers)) as r:
+                self.assertEqual(json.load(r)["api_token"],"api-secret")
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(url+"/v1/status",headers=headers))
+            self.assertEqual(e.exception.code,401)
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                post("/admin/config",headers,b'{"action":"toggle","id":"photos","enabled":false}')
+            self.assertEqual(e.exception.code,403)
+            with post("/admin/logout",{**headers,"Origin":url}) as r:
+                self.assertIn("Max-Age=0",r.headers["Set-Cookie"])
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(urllib.request.Request(url+"/admin/config",headers={"Cookie":headers["Cookie"]+"bad"}))
+            self.assertEqual(e.exception.code,401)
         finally:
             server.shutdown(); server.server_close(); t.join()
 

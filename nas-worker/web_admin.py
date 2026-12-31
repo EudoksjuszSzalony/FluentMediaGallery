@@ -3,6 +3,10 @@ import contextlib
 import hmac
 import json
 import os
+import secrets
+import ssl
+import time
+from http.cookies import SimpleCookie, CookieError
 import tempfile
 import threading
 from pathlib import Path
@@ -30,13 +34,14 @@ def atomic_config(path, cfg):
             os.unlink(tmp)
 
 class Admin:
-    def __init__(self, config, token_file, catalog, journal):
+    def __init__(self, config, token_file, catalog, journal, api_token=None):
         self.config = config
         self.token = token_file.read_text().strip()
         if len(self.token) < 32 or not self.token.isascii():
             raise ValueError("Invalid admin token")
         self.mounts = json.loads(catalog.read_text())["mounts"]
         self.journal = journal
+        self.api_token = api_token
         self.reload = threading.Event()
         self.lock = threading.Lock()
         for r in load_config(config)["roots"]:
@@ -106,8 +111,74 @@ class Admin:
             self.reload.set()
             return {"saved": True, "reloading": True}
 
-    def auth(self, handler):
+    # Only the signed, expiring session is persisted by the browser. The raw
+    # administrator token is not stored in localStorage or in the cookie.
+    SESSION_COOKIE = "fmg_admin_session"
+    SESSION_SECONDS = 30 * 24 * 60 * 60
+
+    def sign_session(self, payload):
+        return hmac.digest(self.token.encode(), ("fmg-admin-session:" + payload).encode(), "sha256").hex()
+
+    def new_session(self, remember):
+        ttl = self.SESSION_SECONDS if remember else 12 * 60 * 60
+        payload = str(int(time.time()) + ttl) + "." + secrets.token_hex(24)
+        return payload + "." + self.sign_session(payload)
+
+    def valid_session(self, handler):
+        try:
+            cookies = SimpleCookie(handler.headers.get("Cookie", ""))
+            value = cookies[self.SESSION_COOKIE].value
+            expiry, nonce, signature = value.split(".")
+            now = int(time.time())
+            if not now < int(expiry) <= now + self.SESSION_SECONDS or len(nonce) != 48:
+                return False
+            return hmac.compare_digest(signature, self.sign_session(expiry + "." + nonce))
+        except (CookieError, KeyError, ValueError, TypeError):
+            return False
+
+    def bearer_auth(self, handler):
         return hmac.compare_digest(handler.headers.get("Authorization", "").encode(), ("Bearer " + self.token).encode())
+
+    def auth(self, handler):
+        return self.bearer_auth(handler) or self.valid_session(handler)
+
+    def same_origin(self, handler):
+        try:
+            origin = urlsplit(handler.headers.get("Origin", ""))
+            host = handler.headers.get("Host", "")
+            # HTTPS reverse proxies may terminate TLS before the loopback worker.
+            return origin.scheme in ("https", "http") and origin.netloc == host and not origin.path and not origin.query and not origin.fragment
+        except ValueError:
+            return False
+
+    def cookie(self, handler, value, remember=False, clear=False):
+        result = self.SESSION_COOKIE + "=" + value + "; Path=/admin; HttpOnly; SameSite=Strict"
+        if isinstance(handler.connection, ssl.SSLSocket) or handler.headers.get("Origin", "").startswith("https://"):
+            result += "; Secure"
+        if clear:
+            result += "; Max-Age=0"
+        elif remember:
+            result += "; Max-Age=" + str(self.SESSION_SECONDS)
+        return result
+
+    def session_reply(self, handler, value, remember=False, clear=False):
+        data = b'{"ok":true}'
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Set-Cookie", self.cookie(handler, value, remember, clear))
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    def read_body(self, h):
+        n = int(h.headers.get("Content-Length", "0"))
+        if not 0 < n <= 16384 or h.headers.get("Content-Type") != "application/json":
+            raise ValueError("Invalid request")
+        body = json.loads(h.rfile.read(n))
+        if not isinstance(body, dict):
+            raise ValueError("Invalid request")
+        return body
 
     def handle_get(self, h):
         path = urlsplit(h.path).path
@@ -123,9 +194,12 @@ class Admin:
             h.end_headers()
             h.wfile.write(data)
             return True
-        if path == "/admin/config":
+        if path in ("/admin/config", "/admin/keys"):
             if not self.auth(h):
                 h.reply(401, {"error": "Unauthorized"})
+            elif path == "/admin/keys":
+                # Never include API credentials in status/config or ordinary logs.
+                h.reply(200, {"api_token": self.api_token})
             else:
                 with self.lock:
                     h.reply(200, self.snapshot())
@@ -133,20 +207,30 @@ class Admin:
         return False
 
     def handle_post(self, h):
-        if urlsplit(h.path).path != "/admin/config":
+        path = urlsplit(h.path).path
+        if path not in ("/admin/config", "/admin/login", "/admin/logout"):
             return False
+        # Cookie-authenticated writes and login require the browser's exact
+        # same-origin header. Bearer-only API clients aren't subject to CSRF.
+        if (path != "/admin/config" or not self.bearer_auth(h)) and not self.same_origin(h):
+            h.reply(403, {"error": "Origin rejected"})
+            return True
+        if path == "/admin/logout":
+            self.session_reply(h, "", clear=True)
+            return True
         if not self.auth(h):
             h.reply(401, {"error": "Unauthorized"})
             return True
-        # Bearer authorization is never a cookie, and no CORS is enabled.
         try:
-            n = int(h.headers.get("Content-Length", "0"))
-            if not 0 < n <= 16384 or h.headers.get("Content-Type") != "application/json":
-                raise ValueError("Invalid request")
-            body = json.loads(h.rfile.read(n))
-            if not isinstance(body, dict):
-                raise ValueError("Invalid request")
-            h.reply(202, self.apply(body))
+            body = self.read_body(h)
+            if path == "/admin/login":
+                remember = body.get("remember", False)
+                if type(remember) is not bool or not self.bearer_auth(h):
+                    h.reply(401, {"error": "Unauthorized"})
+                    return True
+                self.session_reply(h, self.new_session(remember), remember)
+            else:
+                h.reply(202, self.apply(body))
         except (ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
             h.reply(400, {"error": str(e)})
         return True
