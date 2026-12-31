@@ -130,6 +130,11 @@ public sealed class FolderNodeRow
     public string Path { get; }
     public bool IsShortcut { get; }
     public bool IsRoot { get; }
+    // A pin and the original source have independent expansion state.
+    public string? ShortcutRootPath { get; }
+    public string ExpansionKey => MakeExpansionKey(SourceId, Path, ShortcutRootPath);
+    public static string MakeExpansionKey(long sourceId, string path, string? shortcutRootPath)
+        => $"{sourceId}|{shortcutRootPath}|{path}";
     public int Depth { get; }
     public string DisplayTitle { get; }
     public string Status { get; }
@@ -141,17 +146,18 @@ public sealed class FolderNodeRow
             : Microsoft.UI.Xaml.Visibility.Visible;
 
     public FolderNodeRow(long sourceId, string path, int depth, bool isRoot,
-        bool isShortcut, bool expanded, string status)
+        bool isShortcut, bool expanded, string status, string? shortcutRootPath = null)
     {
         SourceId = sourceId;
         Path = path;
         IsRoot = isRoot;
         IsShortcut = isShortcut;
+        ShortcutRootPath = shortcutRootPath;
         Depth = depth;
         DisplayTitle = (isShortcut ? "↗ " : "") +
             (System.IO.Path.GetFileName(path.TrimEnd('\\')) is { Length: > 0 } name ? name : path);
         Status = status;
-        Chevron = isShortcut ? " " : expanded ? "▾" : "▸";
+        Chevron = expanded ? "▾" : "▸";
         Indent = new Microsoft.UI.Xaml.Thickness(Math.Min(12 * depth, 72), 0, 0, 0);
     }
 }

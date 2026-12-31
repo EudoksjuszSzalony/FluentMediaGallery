@@ -103,7 +103,8 @@
                     </ListView.ItemContainerStyle>
                     <ListView.ItemTemplate>
                         <DataTemplate>
-                            <Grid Margin="{Binding Indent}" Padding="2,1" MinHeight="27">
+                            <Grid Margin="{Binding Indent}" Padding="2,1" MinHeight="27"
+                                  Background="Transparent" RightTapped="FolderRow_RightTapped">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="22"/>

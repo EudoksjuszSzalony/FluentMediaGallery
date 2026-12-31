@@ -206,14 +206,15 @@ public sealed partial class MainWindow : Window
     {
         var version = ++_folderTreeVersion;
         var rows = new List<FolderNodeRow>();
+        // Pinned entries stay at the top even when the ordinary source tree is expanded.
+        var shortcuts = await _database.ListShortcutsAsync();
+        foreach (var shortcut in shortcuts)
+            await AppendFolderAsync(rows, shortcut.SourceId, shortcut.FolderPath, 0,
+                isRoot: false, "Skrót · ten sam indeks", shortcut.FolderPath);
+
         foreach (var root in _sources.ToArray())
             await AppendFolderAsync(rows, root.Source.Id, root.Source.Root, 0,
                 isRoot: true, root.Status);
-
-        var shortcuts = await _database.ListShortcutsAsync();
-        foreach (var shortcut in shortcuts)
-            rows.Add(new FolderNodeRow(shortcut.SourceId, shortcut.FolderPath, 0,
-                false, true, false, "Skrót · ten sam indeks"));
 
         if (version != _folderTreeVersion || !_isReady) return;
 
@@ -222,7 +223,8 @@ public sealed partial class MainWindow : Window
         static bool SameNode(FolderNodeRow a, FolderNodeRow b) =>
             a.SourceId == b.SourceId && a.IsRoot == b.IsRoot &&
             a.IsShortcut == b.IsShortcut && a.Depth == b.Depth &&
-            string.Equals(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+            string.Equals(a.Path, b.Path, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(a.ShortcutRootPath, b.ShortcutRootPath, StringComparison.OrdinalIgnoreCase);
 
         var prefix = 0;
         while (prefix < _folderRows.Count && prefix < rows.Count &&
@@ -238,7 +240,14 @@ public sealed partial class MainWindow : Window
                suffix < rows.Count - prefix &&
                SameNode(_folderRows[_folderRows.Count - 1 - suffix],
                    rows[rows.Count - 1 - suffix]))
+        {
+            var oldIndex = _folderRows.Count - 1 - suffix;
+            var newRow = rows[rows.Count - 1 - suffix];
+            if (_folderRows[oldIndex].Chevron != newRow.Chevron ||
+                _folderRows[oldIndex].Status != newRow.Status)
+                _folderRows[oldIndex] = newRow;
             suffix++;
+        }
 
         while (_folderRows.Count > prefix + suffix)
             _folderRows.RemoveAt(prefix);
@@ -247,16 +256,17 @@ public sealed partial class MainWindow : Window
     }
 
     private async Task AppendFolderAsync(List<FolderNodeRow> rows, long sourceId,
-        string folder, int depth, bool isRoot, string status)
+        string folder, int depth, bool isRoot, string status, string? shortcutRootPath = null)
     {
-        var expanded = _expandedFolders.Contains(folder);
-        rows.Add(new FolderNodeRow(sourceId, folder, depth, isRoot, false, expanded,
-            status));
+        var expanded = _expandedFolders.Contains(FolderNodeRow.MakeExpansionKey(sourceId, folder, shortcutRootPath));
+        var isShortcut = shortcutRootPath is not null && depth == 0;
+        rows.Add(new FolderNodeRow(sourceId, folder, depth, isRoot, isShortcut, expanded,
+            status, shortcutRootPath));
         if (!expanded || depth >= 20) return;
 
         var children = await _database.GetIndexedChildFoldersAsync(sourceId, folder);
         foreach (var child in children)
-            await AppendFolderAsync(rows, sourceId, child, depth + 1, false, "");
+            await AppendFolderAsync(rows, sourceId, child, depth + 1, false, "", shortcutRootPath);
     }
 
     private void UpdateHeader()
@@ -1621,15 +1631,128 @@ public sealed partial class MainWindow : Window
 
     private async void FolderToggle_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isReady || sender is not Button { Tag: FolderNodeRow folder } || folder.IsShortcut)
+        if (!_isReady || _registeringLocation || sender is not Button { Tag: FolderNodeRow folder })
             return;
-        if (!_expandedFolders.Add(folder.Path))
-            _expandedFolders.Remove(folder.Path);
+        if (!_expandedFolders.Add(folder.ExpansionKey))
+            _expandedFolders.Remove(folder.ExpansionKey);
         try { await ReloadFolderTreeAsync(); }
         catch (Exception ex)
         {
             if (_isReady) OperationStatus.Text = "Błąd drzewa folderów: " + ex.Message;
         }
+    }
+
+    private void FolderRow_RightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (!_isReady || sender is not FrameworkElement { DataContext: FolderNodeRow row } element)
+            return;
+        e.Handled = true;
+        var source = _sources.FirstOrDefault(x => x.Source.Id == row.SourceId)?.Source;
+        if (source is null) return;
+
+        var pinned = _folderRows.Any(x => x.IsShortcut && x.SourceId == row.SourceId &&
+            string.Equals(x.Path, row.Path, StringComparison.OrdinalIgnoreCase));
+        var menu = new MenuFlyout();
+        var pin = new MenuFlyoutItem { Text = "Przypnij (utwórz skrót)", IsEnabled = !pinned };
+        pin.Click += async (_, _) => await ChangeShortcutAsync(row, true);
+        menu.Items.Add(pin);
+        var unpin = new MenuFlyoutItem { Text = "Usuń skrót", IsEnabled = pinned };
+        unpin.Click += async (_, _) => await ChangeShortcutAsync(row, false);
+        menu.Items.Add(unpin);
+        // Only a registered root can be unregistered. A descendant or shortcut
+        // is navigation, not a separately indexed source.
+        if (row.IsRoot)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var remove = new MenuFlyoutItem { Text = "Usuń lokalizację" };
+            remove.Click += async (_, _) => await RemoveLocationAsync(source);
+            menu.Items.Add(remove);
+        }
+        menu.ShowAt(element);
+    }
+
+    private async Task ChangeShortcutAsync(FolderNodeRow row, bool pin)
+    {
+        if (!_isReady || _registeringLocation || _nasSettingsBusy || _autoUiRefreshActive) return;
+        _registeringLocation = true;
+        try
+        {
+            if (pin)
+                await Task.Run(() => _database.PinShortcutAsync(row.SourceId, row.Path));
+            else
+            {
+                await Task.Run(() => _database.RemoveShortcutAsync(row.SourceId, row.Path));
+                var prefix = $"{row.SourceId}|{row.Path}|";
+                _expandedFolders.RemoveWhere(key => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            }
+            if (!_isReady) return;
+            await ReloadFolderTreeAsync();
+            OperationStatus.Text = pin ? "Przypięto skrót bez ponownego indeksowania."
+                : "Usunięto tylko skrót. Lokalizacja i zdjęcia pozostają w bibliotece.";
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd skrótu: " + ex.Message;
+        }
+        finally { _registeringLocation = false; }
+    }
+
+    private async Task RemoveLocationAsync(LibrarySource source)
+    {
+        if (!_isReady || _registeringLocation || _nasSettingsBusy || _autoUiRefreshActive ||
+            _autoTransition || _manualScanActive || _activeOperation is not null ||
+            _favoriteBusy || _loadingPage || _loadingMore || _openViewers.Count > 0)
+        {
+            if (_isReady) OperationStatus.Text = "Zakończ bieżącą operację i zamknij podglądy przed usunięciem lokalizacji.";
+            return;
+        }
+        _registeringLocation = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = LayoutRoot.XamlRoot,
+                Title = "Usunąć lokalizację z biblioteki?",
+                Content = source.Root + "\n\nUsunięty zostanie lokalny indeks tej lokalizacji, jej skróty i powiązanie NAS. " +
+                    "Przed usunięciem powstanie kopia bazy SQLite. Lokalne ulubione pozostaną w kopii, ale znikną z aktywnej biblioteki. Oryginalne zdjęcia, filmy, metadane plików " +
+                    "i dane workera na NAS pozostaną nietknięte.",
+                PrimaryButtonText = "Usuń lokalizację",
+                CloseButtonText = "Anuluj",
+                DefaultButton = ContentDialogButton.Close
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || !_isReady) return;
+            await PauseAutoCheckAsync();
+            if (!_isReady) return;
+            _dimensionProbeCancellation?.Cancel();
+            await Task.Run(() => _database.RemoveSourceAsync(source.Id));
+            _expandedFolders.RemoveWhere(key => key.StartsWith($"{source.Id}|", StringComparison.OrdinalIgnoreCase));
+            string? warning = null;
+            if (_nasMappings.Remove(source.Id))
+            {
+                try { NasWorkerPreferences.Save(_nasMappings); }
+                catch (Exception ex) { warning = " Nie udało się zapisać ustawień NAS: " + ex.Message; }
+                _autoIndexTimer.Interval = TimeSpan.FromSeconds(_nasMappings.Count > 0 ? 2 : 5);
+            }
+            // Stop watching deleted roots; the next check recreates watchers for remaining sources.
+            await Task.Run(_autoMonitor.Dispose);
+            if (!_isReady) return;
+            _selectedMedia = null;
+            if (_selectedSourceId == source.Id)
+            {
+                _selectedSourceId = null;
+                _selectedFolderPath = null;
+                _currentPage = 0;
+            }
+            await ReloadSourcesAsync();
+            await LoadSavedViewAsync();
+            await LoadPageAsync();
+            OperationStatus.Text = "Lokalizacja usunięta. Kopia SQLite: Backups/RemovedLocations. Pliki na dysku pozostały." + warning;
+        }
+        catch (Exception ex)
+        {
+            if (_isReady) OperationStatus.Text = "Błąd usuwania lokalizacji: " + ex.Message;
+        }
+        finally { _registeringLocation = false; }
     }
 
     private async Task LoadSelectedViewSafelyAsync()
@@ -1677,9 +1800,11 @@ public sealed partial class MainWindow : Window
 
     private async void SourceItems_ItemClick(object sender, ItemClickEventArgs e)
     {
-        if (!_isReady || e.ClickedItem is not FolderNodeRow row) return;
+        if (!_isReady || _registeringLocation || e.ClickedItem is not FolderNodeRow row) return;
         _selectedSourceId = row.SourceId;
-        _selectedFolderPath = row.IsRoot ? null : row.Path;
+        var root = _sources.FirstOrDefault(x => x.Source.Id == row.SourceId)?.Source.Root;
+        _selectedFolderPath = row.IsRoot || string.Equals(root, row.Path, StringComparison.OrdinalIgnoreCase)
+            ? null : row.Path;
         _currentPage = 0;
         UpdateHeader();
         await LoadSelectedViewSafelyAsync();
@@ -1687,7 +1812,7 @@ public sealed partial class MainWindow : Window
 
     private async void Refresh_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isReady) return;
+        if (!_isReady || _registeringLocation) return;
         try
         {
             await ReloadSourcesAsync();
@@ -1768,7 +1893,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ToggleFavoriteAsync()
     {
-        if (!_isReady || _favoriteBusy || _selectedMedia is not MediaEntry media ||
+        if (!_isReady || _registeringLocation || _favoriteBusy || _selectedMedia is not MediaEntry media ||
             _activeOperation is not null) return;
         _favoriteBusy = true;
         FavoriteButton.IsEnabled = false;

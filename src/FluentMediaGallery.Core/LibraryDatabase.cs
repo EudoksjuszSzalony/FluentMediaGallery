@@ -290,6 +290,83 @@ public sealed class LibraryDatabase
         return items;
     }
 
+    /// <summary>Pin a registered root or descendant without creating a second index.</summary>
+    public async Task<bool> PinShortcutAsync(long sourceId, string folderPath,
+        CancellationToken ct = default)
+    {
+        var folder = NormalizeFolder(folderPath);
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = (SqliteTransaction)transaction;
+        cmd.CommandText = "SELECT root FROM sources WHERE id=$source;";
+        cmd.Parameters.AddWithValue("$source", sourceId);
+        if (await cmd.ExecuteScalarAsync(ct) is not string root || !IsSameOrDescendant(folder, root))
+            throw new InvalidOperationException("Folder does not belong to the registered source.");
+        cmd.CommandText = """
+            INSERT INTO shortcuts(source_id,folder_path) VALUES($source,$folder)
+            ON CONFLICT(folder_path) DO NOTHING;
+            """;
+        cmd.Parameters.AddWithValue("$folder", folder);
+        var added = await cmd.ExecuteNonQueryAsync(ct) != 0;
+        await transaction.CommitAsync(ct);
+        return added;
+    }
+
+    /// <summary>Only removes the navigation shortcut. No media or preferences are changed.</summary>
+    public async Task<bool> RemoveShortcutAsync(long sourceId, string folderPath,
+        CancellationToken ct = default)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "DELETE FROM shortcuts WHERE source_id=$source AND folder_path=$folder;";
+        cmd.Parameters.AddWithValue("$source", sourceId);
+        cmd.Parameters.AddWithValue("$folder", NormalizeFolder(folderPath));
+        return await cmd.ExecuteNonQueryAsync(ct) != 0;
+    }
+
+    /// <summary>Explicitly unregister a source and its local catalogue; never touches media on disk.</summary>
+    public async Task<bool> RemoveSourceAsync(long sourceId, CancellationToken ct = default)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var exists = connection.CreateCommand();
+        exists.CommandText = "SELECT 1 FROM sources WHERE id=$source;";
+        exists.Parameters.AddWithValue("$source", sourceId);
+        if (await exists.ExecuteScalarAsync(ct) is null) return false;
+
+        // A consistent SQLite snapshot includes committed WAL data. Fail closed
+        // if the backup cannot be created before deleting local-only ratings.
+        var backupFolder = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(DatabasePath))!,
+            "Backups", "RemovedLocations");
+        Directory.CreateDirectory(backupFolder);
+        var backupPath = Path.Combine(backupFolder,
+            $"BeforeRemove_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{sourceId}_{Guid.NewGuid():N}.sqlite");
+        await using (var backup = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = backupPath, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false
+        }.ToString()))
+        {
+            await backup.OpenAsync(ct);
+            connection.BackupDatabase(backup);
+        }
+        ct.ThrowIfCancellationRequested();
+
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = (SqliteTransaction)transaction;
+        cmd.Parameters.AddWithValue("$source", sourceId);
+        cmd.CommandText = """
+            DELETE FROM nas_cursors WHERE source_id=$source;
+            DELETE FROM shortcuts WHERE source_id=$source;
+            DELETE FROM media WHERE source_id=$source;
+            """;
+        await cmd.ExecuteNonQueryAsync(ct);
+        cmd.CommandText = "DELETE FROM sources WHERE id=$source;";
+        var removed = await cmd.ExecuteNonQueryAsync(ct) != 0;
+        await transaction.CommitAsync(ct);
+        return removed;
+    }
+
     /// <summary>
     /// Lists immediate children having at least one indexed media item; makes no filesystem calls
     /// and remains useful when the selected NAS is temporarily offline.

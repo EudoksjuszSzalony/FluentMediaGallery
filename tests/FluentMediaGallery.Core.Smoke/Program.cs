@@ -545,6 +545,42 @@ try
     try { _=NasWorkerSync.MapPath(nasSource.Root,"../outside.jpg"); } catch (InvalidDataException) { nasTraversalRejected=true; }
     Check(nasTraversalRejected,"NAS traversal rejected");
 
+    // Context-menu operations use SQLite only and never delete source files.
+    var nasFolder = Path.GetDirectoryName(nasPhoto.FullPath)!;
+    Directory.CreateDirectory(nasFolder);
+    File.WriteAllText(nasPhoto.FullPath, "original test media");
+    var otherSource = await nasDb.AddSourceAsync(Path.Combine(temp, "OtherNasMedia"));
+    var otherPhoto = new MediaFile(Path.Combine(otherSource.Root, "keep.jpg"), "keep.jpg", MediaKind.Photo, 10, baseTicks);
+    await nasDb.UpsertBatchAsync(otherSource.Id, 1, new[] { otherPhoto });
+    Check(await nasDb.PinShortcutAsync(nasSource.Id, nasSource.Root), "registered root can be pinned");
+    Check(await nasDb.PinShortcutAsync(nasSource.Id, nasFolder), "descendant can be pinned");
+    Check(!await nasDb.PinShortcutAsync(nasSource.Id, nasFolder), "duplicate pin ignored");
+    bool foreignPinRejected = false;
+    try { await nasDb.PinShortcutAsync(nasSource.Id, otherSource.Root); }
+    catch (InvalidOperationException) { foreignPinRejected = true; }
+    Check(foreignPinRejected, "cannot pin folder belonging to another source");
+    Check((await nasDb.GetIndexedChildFoldersAsync(nasSource.Id, nasSource.Root)).Contains(nasFolder, StringComparer.OrdinalIgnoreCase),
+        "pinned root can query its existing indexed children");
+    Check(await nasDb.RemoveShortcutAsync(nasSource.Id, nasFolder), "unpin descendant");
+    Check((await nasDb.GetByPathAsync(nasPhoto.FullPath))?.FavoriteOverride == true &&
+        await nasDb.CountMediaAsync() == 2, "unpin preserves media and local favorites");
+    Check(await nasDb.PinShortcutAsync(nasSource.Id, nasFolder), "repin descendant");
+    Check(await nasDb.PinShortcutAsync(otherSource.Id, otherSource.Root), "pin unrelated source");
+    Check(await nasDb.RemoveSourceAsync(nasSource.Id), "explicitly remove source with NAS cursor and pins");
+    Check((await nasDb.ListSourcesAsync()).Single().Id == otherSource.Id &&
+        (await nasDb.ListShortcutsAsync()).Single().SourceId == otherSource.Id &&
+        await nasDb.GetNasCursorAsync(nasSource.Id, CancellationToken.None) is null &&
+        await nasDb.CountMediaAsync() == 1, "source removal clears only its local index, pins and cursor");
+    Check(File.ReadAllText(nasPhoto.FullPath) == "original test media", "source removal never deletes original");
+    Check(!await nasDb.RemoveSourceAsync(nasSource.Id), "repeated removal is a no-op");
+    var removalBackup = Directory.GetFiles(Path.Combine(Path.GetDirectoryName(nasDb.DatabasePath)!,
+        "Backups", "RemovedLocations"), "*.sqlite").Single();
+    var backupDb = new LibraryDatabase(removalBackup);
+    Check((await backupDb.GetByPathAsync(nasPhoto.FullPath))?.FavoriteOverride == true &&
+        (await backupDb.GetNasCursorAsync(nasSource.Id, CancellationToken.None))?.Sequence == 3,
+        "consistent pre-removal backup preserves local favorite and NAS cursor");
+
+
 }
 finally
 {
