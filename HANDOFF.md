@@ -515,3 +515,7 @@ NEXT STEPS:
 - User installation log for commit 2aa6f0b: Docker build PASS, image assets readable under non-root service account PASS, direct media bind mounts/root markers/app permissions PASS, container Started and loopback port 8766 mapped. Confirms actual TrueNAS build/start and initial read-only mount preflight; no broader parent ACL change required for these checks.
 - Full initial scan, ongoing worker process health, API authentication, WebGUI access, real SMB file change detection, and actual backup remain to verify; container Up for less than a second is not proof of completed indexing.
 - Next: query authenticated /v1/status locally, inspect logs and verify both root complete flags/count, then SSH tunnel or trusted TLS reverse proxy for GUI and client integration. Retain private paths and credentials off Git. Windows client integration not implemented.
+
+## 2026-12-31 — NAS WebGUI and initial scan confirmed
+- User screenshot confirms WebGUI authenticated via SSH tunnel after enabling TCP forwarding in TrueNAS SSH service. Both configured sources report Ready, combined 198,652 indexed media files (186,939 + 11,713). This verifies completed initial scans on actual TrueNAS storage at production scale, not scan duration or change detection latency.
+- Next: verify incremental SMB create/rename/delete on a disposable test copy, restart/reconciliation, and inspect actual backup existence/restore. Replace temporary tunnel with authenticated trusted HTTPS before Windows client integration. No runtime code changes in this documentation commit.
