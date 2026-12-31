@@ -504,3 +504,9 @@ NEXT STEPS:
 - Fixed explicit context whitelist and added regression unit test requiring all flat Dockerfile COPY source files to exist and be included while keeping other files excluded. Installer now checks daemon availability before writing local configuration; directs administrator to TrueNAS Apps UI rather than manipulating systemd.
 - Existing deployment/config/tokens/root markers remain intact. Rerun prior install command after fast-forward pull. No ACL changes or media changes in this fix.
 - Validation: 8/8 Python unit tests, including Dockerfile/context consistency, PASS; installer bash syntax PASS. Docker daemon not available in development environment; real TrueNAS build and permissions preflight remain user verification. No GitHub Actions.
+
+## 2026-12-31 — Normalize NAS worker image permissions
+- TrueNAS user reports successful build after .dockerignore fix, then PermissionError on importing /app/worker.py under configured non-root UID/GID. Source checkout mode/ACL propagated into image is likely cause; no evidence of a media mount permission failure yet.
+- Dockerfile now explicitly makes /app traversable (0755) and copies all runtime assets root-owned with mode 0644. Does not change host files, dataset ACLs, service UID, image read-only policy, or state.
+- Installer checks image readability/non-writability for all four runtime assets under actual container UID/GID before imports, with targeted diagnostic; tests check Dockerfile flags and build context allowlist.
+- Validation: 9/9 Python tests PASS, bash and embedded preflight syntax PASS. Docker runtime unavailable locally; user to rerun installer on TrueNAS and verify actual image permissions, bind mounts, and startup. No CI.

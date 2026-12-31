@@ -112,7 +112,15 @@ DC=(docker compose --project-name fmg-worker -f "$BASE/compose.generated.json")
 "${DC[@]}" run --rm --no-deps --entrypoint python fmg-worker -c '
 import json, os
 from pathlib import Path
+for name in ("worker.py","web_admin.py","admin.html","admin.js"):
+    p=Path("/app")/name
+    if not os.access(p,os.R_OK):
+        raise PermissionError(f"Image asset unreadable: {p}; uid={os.getuid()} gid={os.getgid()} mode={oct(p.stat().st_mode & 0o777)}")
+    if os.access(p,os.W_OK):
+        raise PermissionError(f"Image asset unexpectedly writable: {p}")
+print(f"PASS: image assets readable as uid={os.getuid()} gid={os.getgid()}")
 from worker import load_config, root_ok
+from web_admin import Admin
 cfg=load_config(Path("/config/worker.json"))
 catalog=json.loads(Path("/secrets/mounts.json").read_text())
 for mount in catalog["mounts"]:
