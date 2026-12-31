@@ -510,3 +510,8 @@ NEXT STEPS:
 - Dockerfile now explicitly makes /app traversable (0755) and copies all runtime assets root-owned with mode 0644. Does not change host files, dataset ACLs, service UID, image read-only policy, or state.
 - Installer checks image readability/non-writability for all four runtime assets under actual container UID/GID before imports, with targeted diagnostic; tests check Dockerfile flags and build context allowlist.
 - Validation: 9/9 Python tests PASS, bash and embedded preflight syntax PASS. Docker runtime unavailable locally; user to rerun installer on TrueNAS and verify actual image permissions, bind mounts, and startup. No CI.
+
+## 2026-12-31 — TrueNAS worker installation confirmed
+- User installation log for commit 2aa6f0b: Docker build PASS, image assets readable under non-root service account PASS, direct media bind mounts/root markers/app permissions PASS, container Started and loopback port 8766 mapped. Confirms actual TrueNAS build/start and initial read-only mount preflight; no broader parent ACL change required for these checks.
+- Full initial scan, ongoing worker process health, API authentication, WebGUI access, real SMB file change detection, and actual backup remain to verify; container Up for less than a second is not proof of completed indexing.
+- Next: query authenticated /v1/status locally, inspect logs and verify both root complete flags/count, then SSH tunnel or trusted TLS reverse proxy for GUI and client integration. Retain private paths and credentials off Git. Windows client integration not implemented.
