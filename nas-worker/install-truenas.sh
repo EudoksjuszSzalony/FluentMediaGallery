@@ -26,7 +26,7 @@ runuser -u fmg-worker -- mkdir -p -- "$BASE/config" "$BASE/state" "$BASE/backups
 mkdir -p -- "$BASE/secrets"
 export FMG_BASE="$BASE" FMG_CODE="$HERE" UID_FMG GID_FMG
 python3 - "$@" <<'PY'
-import json, os, re, secrets, sys, tempfile
+import ipaddress, json, os, re, secrets, ssl, sys, tempfile
 from pathlib import Path
 base=Path(os.environ["FMG_BASE"])
 uid,gid=int(os.environ["UID_FMG"]),int(os.environ["GID_FMG"])
@@ -93,14 +93,37 @@ if not config.exists():
 for name in ("api-token","admin-token"):
     atomic(base/"secrets"/name,secrets.token_hex(32)+"\n",(uid,gid),exclusive=True)
 atomic(prior,dump({"mounts":mounts}),(uid,gid))
+# Optional direct HTTPS. The default continues to be HTTP on loopback only.
+tls_config=base/"secrets/https.json"
+tls=json.loads(tls_config.read_text()) if tls_config.exists() else None
+requested=[os.environ.get(x) for x in ("FMG_HTTPS_BIND","FMG_TLS_CERT","FMG_TLS_KEY")]
+if any(requested):
+    if not all(requested): raise ValueError("Set FMG_HTTPS_BIND, FMG_TLS_CERT and FMG_TLS_KEY together")
+    bind, cert, key=requested
+    ip=ipaddress.ip_address(bind)
+    if ip.version!=4 or ip.is_unspecified or ip.is_multicast or not ip.is_private:
+        raise ValueError("Use an explicit private IPv4 address, not a wildcard")
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert,key)  # Reject mismatched/invalid key before replacing files.
+    # Read only; never change ownership or permissions of original NAS certificate.
+    atomic(base/"secrets/tls.crt",Path(cert).read_text(),(uid,gid))
+    atomic(base/"secrets/tls.key",Path(key).read_text(),(uid,gid))
+    tls={"bind":bind}
+    atomic(tls_config,dump(tls),(uid,gid))
+if tls:
+    ip=ipaddress.ip_address(tls["bind"])
+    if ip.version!=4 or ip.is_unspecified or ip.is_multicast or not ip.is_private:
+        raise ValueError("Invalid persisted HTTPS bind")
+ports=[f"{tls['bind']}:8766:8766"] if tls else ["127.0.0.1:8766:8766"]
+tls_args=["--tls-cert","/secrets/tls.crt","--tls-key","/secrets/tls.key"] if tls else []
 for name in ("config","state","backups","secrets"):
     volumes.append({"type":"bind","source":str(base/name),"target":"/"+name,"read_only":name=="secrets","bind":{"create_host_path":False}})
 compose={"services":{"fmg-worker":{
     "build":{"context":os.environ["FMG_CODE"]},"restart":"unless-stopped",
     "user":f"{uid}:{gid}","read_only":True,"cap_drop":["ALL"],
     "security_opt":["no-new-privileges:true"],"tmpfs":["/tmp"],
-    "ports":["127.0.0.1:8766:8766"],"volumes":volumes,
-    "command":["serve","--host","0.0.0.0","--token-file","/secrets/api-token","--admin-token-file","/secrets/admin-token","--mount-catalog","/secrets/mounts.json","--backup-dir","/backups"]
+    "ports":ports,"volumes":volumes,
+    "command":["serve","--host","0.0.0.0","--token-file","/secrets/api-token","--admin-token-file","/secrets/admin-token","--mount-catalog","/secrets/mounts.json","--backup-dir","/backups"]+tls_args
 }}}
 atomic(base/"compose.generated.json",dump(compose))
 PY
@@ -135,10 +158,18 @@ for p in ("/config","/state","/backups"):
     assert os.access(p,os.W_OK|os.X_OK), f"App directory cannot be written: {p}"
 for p in ("/secrets/api-token","/secrets/admin-token"):
     assert len(Path(p).read_text().strip())>=32
+if Path("/secrets/https.json").exists():
+    import ssl
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("/secrets/tls.crt","/secrets/tls.key")
+    print("PASS: TLS certificate/key readable and matching")
 print("PASS: direct media mounts, root markers and app permissions")
 '
 "${DC[@]}" up -d --no-build
 "${DC[@]}" ps
-echo "Admin: http://127.0.0.1:8766/ (SSH tunnel or trusted TLS reverse proxy only)"
+if [[ -f "$BASE/secrets/https.json" ]]; then
+  echo "HTTPS enabled on configured LAN address:8766; use the hostname in the certificate SAN."
+else
+  echo "Admin: http://127.0.0.1:8766/ (SSH tunnel or trusted TLS reverse proxy only)"
+fi
 echo "Admin credential stored in $BASE/secrets/admin-token; API credential separate."
 echo "Logs: docker compose --project-name fmg-worker -f '$BASE/compose.generated.json' logs --tail=100"

@@ -38,3 +38,22 @@ over SMB. Journal retention is unbounded in stage 1.
 Online SQLite backup archives include the database and root configuration with checksums.
 Restore into empty state rotates the stream and requires reconciliation; credentials,
 media and Windows SQLite backups are separate.
+
+## Stage 2 implemented (2026-12-31)
+In the Windows library select a registered exact UNC root, click NAS Worker, enter
+the endpoint (trusted HTTPS or HTTP on loopback only), worker root ID and API
+token (not admin token). The token is stored in the user's Windows Credential
+Locker; mapping settings are local JSON. The client confirms the shared
+.fmg-root-id marker against the worker's authenticated root identity before
+applying changes. Update worker first because older status lacks identity.
+Initial manifest pages are collected completely at a stable head and validated
+against count before committing. Delta pages use a durable per-source cursor
+in the Windows SQLite transaction; deletion events require targeted SMB
+confirmation. Root/stream gaps restart the manifest. Existing favorites,
+creation timestamps and unchanged cached metadata are retained. New rows use
+modified time as approximate creation time until verified elsewhere. The
+first manifest uses RAM proportional to source size, not media contents.
+A mapped source is excluded from automatic SMB scans even when the worker is
+unreachable; manually choose Disable NAS in the source dialog to resume SMB
+scans. Manual Check new files requests a complete NAS manifest for mapped roots.
+The UI and C# smoke tests require actual Windows compilation and validation.

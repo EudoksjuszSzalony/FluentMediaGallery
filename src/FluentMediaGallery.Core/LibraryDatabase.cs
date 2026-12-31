@@ -52,6 +52,10 @@ public sealed class LibraryDatabase
                 last_scan_utc TEXT,
                 last_error TEXT
             );
+            CREATE TABLE IF NOT EXISTS nas_cursors (
+                source_id INTEGER PRIMARY KEY REFERENCES sources(id),
+                mapping TEXT NOT NULL, stream TEXT NOT NULL, sequence INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS view_preferences (
                 view_key TEXT PRIMARY KEY COLLATE NOCASE,
                 sort_key TEXT NOT NULL DEFAULT 'modified-desc',
@@ -363,6 +367,84 @@ public sealed class LibraryDatabase
         cmd.Parameters.AddWithValue("$utc", DateTime.UtcNow.ToString("O"));
         cmd.Parameters.AddWithValue("$id", sourceId);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task ClearNasCursorAsync(long sourceId, CancellationToken ct = default)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText="DELETE FROM nas_cursors WHERE source_id=$id";
+        cmd.Parameters.AddWithValue("$id",sourceId);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<NasCursor?> GetNasCursorAsync(long sourceId, CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT mapping,stream,sequence FROM nas_cursors WHERE source_id=$id";
+        cmd.Parameters.AddWithValue("$id", sourceId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? new NasCursor(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)) : null;
+    }
+
+    // Metadata and cursor share a transaction; failure/cancellation never advances the cursor.
+    // Mark missing, never delete rows or favorite overrides; preserve known creation time.
+    public async Task<(int Changed, int Missing)> ApplyNasBatchAsync(long sourceId, NasCursor cursor,
+        IReadOnlyCollection<MediaFile> files, IReadOnlyCollection<string> missingPaths, CancellationToken ct)
+    {
+        await using var connection = await OpenAsync(ct);
+        await using var tx = await connection.BeginTransactionAsync(ct);
+        using var up = connection.CreateCommand();
+        up.Transaction = (SqliteTransaction)tx;
+        up.CommandText = """
+            INSERT INTO media(source_id,path,file_name,kind,size,modified_ticks,created_ticks,missing)
+            VALUES($source,$path,$name,$kind,$size,$ticks,$ticks,0)
+            ON CONFLICT(path) DO UPDATE SET file_name=excluded.file_name,kind=excluded.kind,
+                rating_raw=CASE WHEN media.size=excluded.size AND media.modified_ticks=excluded.modified_ticks THEN media.rating_raw ELSE NULL END,
+                rating_checked=CASE WHEN media.size=excluded.size AND media.modified_ticks=excluded.modified_ticks THEN media.rating_checked ELSE 0 END,
+                pixel_width=CASE WHEN media.size=excluded.size AND media.modified_ticks=excluded.modified_ticks THEN media.pixel_width ELSE 0 END,
+                pixel_height=CASE WHEN media.size=excluded.size AND media.modified_ticks=excluded.modified_ticks THEN media.pixel_height ELSE 0 END,
+                size=excluded.size,modified_ticks=excluded.modified_ticks,missing=0
+            WHERE media.source_id=excluded.source_id AND (media.missing<>0 OR media.size<>excluded.size OR
+                media.modified_ticks<>excluded.modified_ticks OR media.kind<>excluded.kind OR media.file_name<>excluded.file_name)
+            """;
+        up.Parameters.AddWithValue("$source", sourceId);
+        foreach (var key in new[] {"$path","$name"}) up.Parameters.Add(key, SqliteType.Text);
+        foreach (var key in new[] {"$kind","$size","$ticks"}) up.Parameters.Add(key, SqliteType.Integer);
+        up.Prepare();
+        int changed=0, missing=0;
+        foreach (var file in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            up.Parameters["$path"].Value=file.FullPath; up.Parameters["$name"].Value=file.Name;
+            up.Parameters["$kind"].Value=(int)file.Kind; up.Parameters["$size"].Value=file.Size;
+            up.Parameters["$ticks"].Value=file.LastWriteUtcTicks;
+            changed += await up.ExecuteNonQueryAsync(ct);
+        }
+        using var del = connection.CreateCommand();
+        del.Transaction = (SqliteTransaction)tx;
+        del.CommandText = "UPDATE media SET missing=1 WHERE source_id=$id AND path=$path AND missing=0";
+        del.Parameters.AddWithValue("$id", sourceId);
+        del.Parameters.Add("$path", SqliteType.Text);
+        del.Prepare();
+        foreach (var path in missingPaths)
+        {
+            ct.ThrowIfCancellationRequested();
+            del.Parameters["$path"].Value=path;
+            missing+=await del.ExecuteNonQueryAsync(ct);
+        }
+        using var save = connection.CreateCommand();
+        save.Transaction=(SqliteTransaction)tx;
+        save.CommandText="INSERT INTO nas_cursors(source_id,mapping,stream,sequence) VALUES($id,$mapping,$stream,$seq) ON CONFLICT(source_id) DO UPDATE SET mapping=excluded.mapping,stream=excluded.stream,sequence=excluded.sequence";
+        save.Parameters.AddWithValue("$id",sourceId);
+        save.Parameters.AddWithValue("$mapping",cursor.Mapping);
+        save.Parameters.AddWithValue("$stream",cursor.Stream);
+        save.Parameters.AddWithValue("$seq",cursor.Sequence);
+        await save.ExecuteNonQueryAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        await tx.CommitAsync(ct);
+        return (changed,missing);
     }
 
     public async Task<int> UpsertBatchAsync(long sourceId, long generation, IReadOnlyList<MediaFile> files, CancellationToken ct = default, bool changedOnly = false)

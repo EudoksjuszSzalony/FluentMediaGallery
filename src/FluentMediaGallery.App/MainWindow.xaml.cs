@@ -19,6 +19,10 @@ public sealed partial class MainWindow : Window
     private readonly LibraryDatabase _database = new();
     private readonly DirectoryIndexer _indexer;
     private readonly AutoLibraryMonitor _autoMonitor;
+    private readonly NasWorkerSync _nasSync;
+    private Dictionary<long, NasWorkerMapping> _nasMappings = new();
+    private int _nasRoundRobin;
+    private bool _nasSettingsBusy;
     private readonly DispatcherQueueTimer _autoIndexTimer;
     private readonly DispatcherQueueTimer _priorityStatusTimer;
     private Task<ScanResult?>? _autoCheckTask;
@@ -101,6 +105,7 @@ public sealed partial class MainWindow : Window
 
         _indexer = new DirectoryIndexer(_database);
         _autoMonitor = new AutoLibraryMonitor(_indexer);
+        _nasSync = new NasWorkerSync(_database);
         _ratingImporter = new RatingImportService(_database, new ShellRatingReader());
         _favorites = new FavoritesService(_database, new ShellRatingReader(), new ShellRatingWriter());
         _uiDispatcher = DispatcherQueue.GetForCurrentThread();
@@ -153,6 +158,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _database.InitializeAsync();
+            _nasMappings = NasWorkerPreferences.Load();
             _isReady = true;
             await ReloadSourcesAsync();
             await LoadSavedViewAsync();
@@ -1877,7 +1883,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_isReady && _autoCheckTask is not null) { RenderAutoActivity(); return; }
-        if (!_isReady || _autoTransition || _manualScanActive || _registeringLocation ||
+        if (!_isReady || _nasSettingsBusy || _autoTransition || _manualScanActive || _registeringLocation ||
             AutoIndexBox.IsChecked != true || _autoCheckTask is not null) return;
 
         // Only refresh while the user is not scrolling; changes are already
@@ -1922,7 +1928,7 @@ public sealed partial class MainWindow : Window
             _autoActivityAt = Environment.TickCount64;
             RenderAutoActivity();
         });
-        var task = Task.Run(() => _autoMonitor.CheckAsync(sources, cts.Token, progress), cts.Token);
+        var task = Task.Run(() => CheckSourcesWithNasAsync(sources, cts.Token, progress), cts.Token);
         _autoCheckTask = task;
         try
         {
@@ -1934,13 +1940,14 @@ public sealed partial class MainWindow : Window
                 _autoTreePending = true;
                 if (_appliedContext?.SourceId is null || _appliedContext.SourceId == result.SourceId)
                     _autoRefreshPending = true;
-                AutoIndexStatus.Text = $"Auto: +/zm. {result.Changed:N0}, brak {result.Missing:N0}";
+                AutoIndexStatus.Text = $"{(_nasMappings.ContainsKey(result.SourceId) ? "NAS" : "Auto")}: +/zm. {result.Changed:N0}, brak {result.Missing:N0}";
             }
             else
             {
                 var old = sources.FirstOrDefault(source => source.Id == result.SourceId);
                 if (old is not null && old.IsOnline != result.Online) _autoTreePending = true;
-                AutoIndexStatus.Text = !result.Online ? "Auto: offline, ponowię" :
+                AutoIndexStatus.Text = _nasMappings.ContainsKey(result.SourceId) ?
+                    (result.Completed ? "NAS: aktualne" : "NAS: oczekuje na kontrolę") : !result.Online ? "Auto: offline, ponowię" :
                     result.RequiresReconcile || !result.Completed ? "Auto: oczekuje na kontrolę" : "Auto: aktualne";
             }
         }
@@ -1960,9 +1967,83 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task<ScanResult?> CheckSourcesWithNasAsync(LibrarySource[] sources, CancellationToken ct, IProgress<ScanActivity> progress)
+    {
+        var mapped = sources.Where(source => _nasMappings.ContainsKey(source.Id)).ToArray();
+        var local = sources.Where(source => !_nasMappings.ContainsKey(source.Id)).ToArray();
+        if (mapped.Length == 0) return await _autoMonitor.CheckAsync(local, ct, progress);
+        // Keep local sources working, but never start SMB watchers/full enumeration for mapped roots.
+        int slot = (_nasRoundRobin++ & int.MaxValue) % (mapped.Length + (local.Length > 0 ? 1 : 0));
+        if (slot == mapped.Length) return await _autoMonitor.CheckAsync(local, ct, progress);
+        var source = mapped[slot];
+        var mapping = _nasMappings[source.Id];
+        progress.Report(new ScanActivity(source.Root, source.Root, "NAS: synchronizacja"));
+        return await _nasSync.CheckAsync(source, mapping, NasWorkerPreferences.Token(source.Id, mapping), ct, progress);
+    }
+
+    private async void NasWorker_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isReady || _nasSettingsBusy || _autoTransition || _manualScanActive || _registeringLocation) return;
+        var source = _sources.FirstOrDefault(row => row.Source.Id == _selectedSourceId)?.Source;
+        if (source is null)
+        {
+            OperationStatus.Text = "Wybierz zarejestrowane źródło SMB po lewej.";
+            return;
+        }
+        _nasSettingsBusy = true;
+        try
+        {
+            await PauseAutoCheckAsync();
+            _nasMappings.TryGetValue(source.Id, out var old);
+            var endpoint = new TextBox { Header = "Adres HTTPS workera (lub lokalny tunel HTTP)", Text = old?.Endpoint ?? "http://127.0.0.1:8766/" };
+            var root = new TextBox { Header = "Identyfikator źródła NAS", Text = old?.RootId ?? "" };
+            var token = new PasswordBox { Header = "Token API (nie token administratora)" };
+            var panel = new StackPanel { Spacing = 8 };
+            panel.Children.Add(new TextBlock { Text = source.Root, TextWrapping = TextWrapping.Wrap });
+            panel.Children.Add(endpoint); panel.Children.Add(root); panel.Children.Add(token);
+            if (old is not null) panel.Children.Add(new TextBlock { Text = "Pusty token zachowuje obecny tylko przy niezmienionym adresie i ID.", TextWrapping = TextWrapping.Wrap });
+            var dialog = new ContentDialog { XamlRoot=LayoutRoot.XamlRoot, Title="NAS Worker", Content=panel,
+                PrimaryButtonText="Zapisz", SecondaryButtonText="Wyłącz NAS", CloseButtonText="Anuluj",
+                IsSecondaryButtonEnabled=old is not null };
+            var action = await dialog.ShowAsync();
+            if (action == ContentDialogResult.None || !_isReady) return;
+            var next = new Dictionary<long, NasWorkerMapping>(_nasMappings);
+            if (action == ContentDialogResult.Secondary)
+            {
+                next.Remove(source.Id);
+                await _database.ClearNasCursorAsync(source.Id);
+            }
+            else
+            {
+                if (!source.Root.StartsWith(@"\\", StringComparison.Ordinal))
+                    throw new InvalidOperationException("NAS wymaga zarejestrowanego udziału UNC.");
+                var mapping = new NasWorkerMapping(endpoint.Text.Trim(), root.Text.Trim());
+                _ = mapping.Validate();
+                if (string.IsNullOrWhiteSpace(token.Password))
+                {
+                    if (old is null || old.Key != mapping.Key)
+                        throw new InvalidOperationException("Podaj token API dla nowego mapowania.");
+                    _ = NasWorkerPreferences.Token(source.Id, mapping);
+                }
+                else NasWorkerPreferences.SaveToken(source.Id, mapping, token.Password.Trim());
+                next[source.Id] = mapping;
+                // Reconfiguration must force a fresh manifest even when a previous cursor exists.
+                await _database.ClearNasCursorAsync(source.Id);
+            }
+            NasWorkerPreferences.Save(next);
+            _nasMappings = next;
+            _autoMonitor.Dispose();
+            OperationStatus.Text = action==ContentDialogResult.Secondary
+                ? "NAS wyłączony dla źródła; powrót do kontroli SMB."
+                : "NAS zapisany. Autoindeks sprawdzi znacznik udziału i pobierze manifest.";
+        }
+        catch (Exception ex) { if (_isReady) OperationStatus.Text="NAS: "+ex.Message; }
+        finally { _nasSettingsBusy=false; }
+    }
+
     private async void Scan_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isReady || _activeOperation is not null || _registeringLocation || _manualScanActive) return;
+        if (!_isReady || _nasSettingsBusy || _activeOperation is not null || _registeringLocation || _manualScanActive) return;
         var source = _sources.FirstOrDefault(s => s.Source.Id == _selectedSourceId)?.Source;
         if (source is null)
         {
@@ -1986,7 +2067,12 @@ public sealed partial class MainWindow : Window
                     OperationStatus.Text = $"{p.Stage} · {p.Scanned:N0} plików · {p.Changed:N0} nowych/zm. · {p.Errors:N0} błędów · {p.Scanned / Math.Max(1, stopwatch.Elapsed.TotalSeconds):N0}/s · {p.Path}";
             });
             ScanResult result;
-            try { result = await Task.Run(() => _indexer.ScanAsync(source, ct: cts.Token, activity: progress), cts.Token); }
+            try
+            {
+                result = await Task.Run(() => _nasMappings.TryGetValue(source.Id, out var mapping)
+                    ? _nasSync.CheckAsync(source, mapping, NasWorkerPreferences.Token(source.Id, mapping), cts.Token, progress, forceManifest: true)
+                    : _indexer.ScanAsync(source, ct: cts.Token, activity: progress), cts.Token);
+            }
             finally { scanning = false; }
             if (!_isReady) return;
             _autoMonitor.MarkManualScan(result);

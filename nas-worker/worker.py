@@ -14,6 +14,7 @@ import re
 import select
 import shutil
 import sqlite3
+import ssl
 import stat
 import struct
 import tempfile
@@ -222,7 +223,7 @@ class Journal:
             head = c.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
             envelope = {"protocol": 1, "stream": stream, "head": head}
             if route == "/v1/status":
-                rows = c.execute("""SELECT r.id,r.complete,r.last_scan,r.error,
+                rows = c.execute("""SELECT r.id,r.identity,r.complete,r.last_scan,r.error,
                     (SELECT COUNT(*) FROM media m WHERE m.root=r.id) AS count FROM roots r ORDER BY r.id""")
                 return 200, envelope | {"roots": [dict(row) for row in rows]}
             if arg("stream") != stream:
@@ -420,6 +421,11 @@ def serve(args, cfg):
             from web_admin import Admin
             admin = Admin(args.config, args.admin_token_file, args.mount_catalog, journal)
         server = ThreadingHTTPServer((args.host, args.port), make_handler(journal, token, admin))
+        if args.tls_cert and args.tls_key:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(args.tls_cert, args.tls_key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         due = {rid: 0.0 for rid in roots}
         pending = set()
@@ -491,6 +497,8 @@ def main():
     run.add_argument("--backup-dir", type=Path)
     run.add_argument("--admin-token-file", type=Path)
     run.add_argument("--mount-catalog", type=Path)
+    run.add_argument("--tls-cert", type=Path)
+    run.add_argument("--tls-key", type=Path)
     b = sub.add_parser("backup")
     b.add_argument("--out", type=Path, required=True)
     r = sub.add_parser("restore")
@@ -504,6 +512,8 @@ def main():
             raise FileNotFoundError("Worker database not found")
         print(backup(args.state / "journal.sqlite", args.config, args.out))
     else:
+        if bool(args.tls_cert) != bool(args.tls_key):
+            parser.error("Both TLS cert and key are required")
         while serve(args, load_config(args.config)):
             LOG.info("Configuration updated; reopening worker")
 if __name__ == "__main__":

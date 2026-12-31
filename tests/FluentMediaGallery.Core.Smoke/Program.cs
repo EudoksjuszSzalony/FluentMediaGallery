@@ -525,6 +525,26 @@ try
         (await pagingDb.GetPageAsync(earlier, 200)).Count == 200,
         "reverse scrolling reloads an evicted SQLite batch");
 
+    var nasDb = new LibraryDatabase(Path.Combine(temp, "Nas", "library.sqlite"));
+    await nasDb.InitializeAsync();
+    var nasSource = await nasDb.AddSourceAsync(Path.Combine(temp, "NasMedia"));
+    var nasPhoto = new MediaFile(NasWorkerSync.MapPath(nasSource.Root,"sub/photo.jpg"),"photo.jpg",MediaKind.Photo,20,baseTicks,baseTicks-20);
+    await nasDb.UpsertBatchAsync(nasSource.Id,1,new[]{nasPhoto});
+    var nasEntry = (await nasDb.GetByPathAsync(nasPhoto.FullPath))!;
+    await nasDb.SetFavoriteOverrideAsync(nasEntry.Id,true);
+    var nasResult = await nasDb.ApplyNasBatchAsync(nasSource.Id,new("mapping","stream",1),
+        new[]{nasPhoto with { Size=25 }},Array.Empty<string>(),CancellationToken.None);
+    Check(nasResult.Changed==1 && (await nasDb.GetByIdAsync(nasEntry.Id)) is { FavoriteOverride:true, CreatedUtcTicks: var nasCreated } && nasCreated==baseTicks-20,
+        "NAS update preserves favorite and original creation date");
+    await nasDb.ApplyNasBatchAsync(nasSource.Id,new("mapping","stream",2),Array.Empty<MediaFile>(),new[]{nasPhoto.FullPath},CancellationToken.None);
+    Check(await nasDb.CountMediaAsync()==0 && (await nasDb.GetNasCursorAsync(nasSource.Id,CancellationToken.None))?.Sequence==2,
+        "NAS missing flag and cursor commit together");
+    await nasDb.ApplyNasBatchAsync(nasSource.Id,new("mapping","stream",3),new[]{nasPhoto},Array.Empty<string>(),CancellationToken.None);
+    Check((await nasDb.GetByPathAsync(nasPhoto.FullPath))?.FavoriteOverride==true,"NAS reappearance preserves favorite");
+    bool nasTraversalRejected=false;
+    try { _=NasWorkerSync.MapPath(nasSource.Root,"../outside.jpg"); } catch (InvalidDataException) { nasTraversalRejected=true; }
+    Check(nasTraversalRejected,"NAS traversal rejected");
+
 }
 finally
 {

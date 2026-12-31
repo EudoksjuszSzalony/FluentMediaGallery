@@ -63,3 +63,28 @@ docker compose --project-name fmg-worker -f /mnt/apps/fmg/compose.generated.json
 Backups are local, then should be copied to independent storage. Keep
 secrets, the local generated Compose file and mount catalog backed up separately.
 No Windows client integration yet. Test on a small selected root first.
+
+## Direct HTTPS on a selected LAN address
+The installer supports optional FMG_HTTPS_BIND (explicit private IPv4 address
+belonging to the NAS), FMG_TLS_CERT and FMG_TLS_KEY (PEM certificate chain and
+matching unencrypted private key from your trusted local CA). Export these
+only in the root shell for the installer, never paste certificate private keys
+or API tokens into chat. Pick a hostname in its SAN and ensure Windows trusts
+the issuer. Example:
+
+```bash
+export FMG_HTTPS_BIND=192.168.1.10
+export FMG_TLS_CERT=/path/to/server-fullchain.pem
+export FMG_TLS_KEY=/path/to/server-key.pem
+bash nas-worker/install-truenas.sh /mnt/apps/fmg important=/mnt/POOL/SHARE/important
+```
+
+Include all previously configured mount arguments. The installer validates the
+certificate/key pair, persists copies in the local secrets directory and binds
+only the selected LAN IP; later reruns preserve HTTPS settings. The worker
+serves TLS 1.2+ directly on port 8766. Use https://certificate-hostname:8766/
+in the browser and Windows client. No certificate bypass, no public exposure.
+For rotation, rerun with the new pair. Keep the existing CA trust chain and
+restrict network access to the intended LAN/VPN. The existing loopback HTTP
+mode remains the default if no HTTPS was configured. Actual TrueNAS TLS
+deployment remains to test.
